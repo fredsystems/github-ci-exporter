@@ -18,7 +18,10 @@ use figment::{
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
-use crate::model::PullRef;
+use crate::{
+    model::PullRef,
+    scheduler::{SchedulerConfig, config::SchedulerConfigError},
+};
 
 /// Default poll interval.
 ///
@@ -146,6 +149,10 @@ pub struct Config {
     /// branches are not channels, and that handling is unchanged regardless
     /// of this list's contents.
     pub release_branch_repos: Vec<String>,
+
+    /// The workflow dispatch scheduler -- see [`crate::scheduler`]. Off by
+    /// default.
+    pub scheduler: SchedulerConfig,
 }
 
 impl Default for Config {
@@ -169,6 +176,7 @@ impl Default for Config {
                 "nix-community/home-manager".to_owned(),
                 "catppuccin/nix".to_owned(),
             ],
+            scheduler: SchedulerConfig::default(),
         }
     }
 }
@@ -201,6 +209,10 @@ pub enum ConfigError {
     },
     #[error("token file {0} is empty")]
     EmptyToken(PathBuf),
+    #[error("invalid scheduler configuration: {0}")]
+    Scheduler(#[from] SchedulerConfigError),
+    #[error("scheduler job `{job}` expands `{owner}/*`, but `{owner}` is not in `orgs`")]
+    SchedulerOwnerNotMonitored { job: String, owner: String },
 }
 
 impl Config {
@@ -268,6 +280,22 @@ impl Config {
                 ));
             }
         }
+        self.scheduler.validate()?;
+        // `owner/*` expands against the collector's discovery, which only
+        // covers `orgs`. An owner missing from it would expand to nothing,
+        // silently, forever.
+        for job in &self.scheduler.jobs {
+            for pattern in job.patterns() {
+                if let crate::scheduler::config::RepoPattern::Owner(owner) = pattern
+                    && !self.orgs.iter().any(|org| org.eq_ignore_ascii_case(&owner))
+                {
+                    return Err(ConfigError::SchedulerOwnerNotMonitored {
+                        job: job.name.clone(),
+                        owner,
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -312,15 +340,22 @@ impl Config {
             }
         }
         let path = self.token_file.as_ref().ok_or(ConfigError::NoToken)?;
-        let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::TokenFile {
-            path: path.clone(),
-            source,
-        })?;
-        let token = raw.trim().to_owned();
-        if token.is_empty() {
-            return Err(ConfigError::EmptyToken(path.clone()));
-        }
-        Ok(token)
+        read_token_file(path)
+    }
+
+    /// Reads every owner's scheduler token, keyed by owner.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if any file is unreadable or empty; a missing
+    /// owner is already rejected by validation.
+    pub fn resolve_scheduler_tokens(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, String>, ConfigError> {
+        self.scheduler
+            .token_files
+            .iter()
+            .map(|(owner, path)| Ok((owner.clone(), read_token_file(path)?)))
+            .collect()
     }
 
     /// Whether `owner/name` is explicitly excluded by the operator.
@@ -332,6 +367,18 @@ impl Config {
     }
 }
 
+fn read_token_file(path: &Path) -> Result<String, ConfigError> {
+    let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::TokenFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let token = raw.trim().to_owned();
+    if token.is_empty() {
+        return Err(ConfigError::EmptyToken(path.to_path_buf()));
+    }
+    Ok(token)
+}
+
 /// jiff-backed replacement for `humantime_serde`: parses and renders the
 /// friendly duration format `jiff::Span` already understands (`"5m"`,
 /// `"1h 30m"`, `"90 seconds"`, `"365d"`, `"30 days"`, `"2w"`, ...), with a day
@@ -339,34 +386,31 @@ impl Config {
 /// configuration duration has no calendar date to measure a variable one
 /// against. See [`parse_duration`] for why a month or year unit is rejected
 /// rather than silently accepted.
-mod jiff_duration {
+#[doc(hidden)]
+pub mod jiff_duration {
     use std::time::Duration;
 
     use serde::{Deserialize as _, Deserializer, Serializer};
 
-    pub(super) fn serialize<S: Serializer>(
-        value: &Duration,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(value: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&super::format_duration(*value))
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Duration, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
         let raw = String::deserialize(deserializer)?;
         super::parse_duration(&raw).map_err(serde::de::Error::custom)
     }
 }
 
 /// As [`jiff_duration`], for `Option<Duration>` under `serde(default)`.
-mod jiff_duration_option {
+#[doc(hidden)]
+pub mod jiff_duration_option {
     use std::time::Duration;
 
     use serde::{Deserialize, Deserializer, Serializer};
 
     #[allow(clippy::ref_option)] // Signature dictated by serde's `with` contract.
-    pub(super) fn serialize<S: Serializer>(
+    pub fn serialize<S: Serializer>(
         value: &Option<Duration>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
@@ -376,7 +420,7 @@ mod jiff_duration_option {
         }
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+    pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<Duration>, D::Error> {
         let raw = Option::<String>::deserialize(deserializer)?;
@@ -874,6 +918,105 @@ mod tests {
         assert_eq!(
             config.release_branch_repos,
             ["nix-community/home-manager", "catppuccin/nix", "o/r"]
+        );
+    }
+
+    #[test]
+    fn the_scheduler_is_off_by_default() {
+        assert!(!Config::default().scheduler.is_enabled());
+    }
+
+    #[test]
+    fn a_scheduler_table_is_read_from_toml_and_validated() {
+        let mut file = tempfile::NamedTempFile::new().expect("create temp config");
+        write!(
+            file,
+            r#"
+            orgs = ["fredsystems"]
+
+            [scheduler]
+            mode = "live"
+            token_files = {{ fredsystems = "/run/credentials/x/dispatch-fredsystems" }}
+
+            [[scheduler.jobs]]
+            name = "nixos-update-flakes"
+            repos = ["fredsystems/nixos"]
+            workflow = "update-flakes.yaml"
+            cron = "0 5 * * 0"
+            inputs = {{ target = "auto" }}
+            "#
+        )
+        .expect("write temp config");
+
+        let config = Config::load(Some(file.path())).expect("config should load");
+        assert_eq!(config.scheduler.mode, crate::scheduler::Mode::Live);
+        assert_eq!(config.scheduler.jobs.len(), 1);
+    }
+
+    #[test]
+    fn an_invalid_scheduler_job_fails_the_whole_load() {
+        let mut file = tempfile::NamedTempFile::new().expect("create temp config");
+        write!(
+            file,
+            r#"
+            orgs = ["fredsystems"]
+
+            [[scheduler.jobs]]
+            name = "bad"
+            repos = ["fredsystems/nixos"]
+            workflow = "update-flakes.yaml"
+            cron = "every sunday"
+            "#
+        )
+        .expect("write temp config");
+
+        assert!(matches!(
+            Config::load(Some(file.path())),
+            Err(ConfigError::Scheduler(
+                SchedulerConfigError::InvalidCron { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn a_wildcard_job_for_an_unmonitored_owner_is_rejected() {
+        let mut config = Config {
+            orgs: vec!["fredsystems".into()],
+            ..Config::default()
+        };
+        config.scheduler.jobs.push(crate::scheduler::JobConfig {
+            name: "weekly".to_owned(),
+            repos: vec!["sdr-enthusiasts/*".to_owned()],
+            exclude: Vec::new(),
+            workflow: "update-flakes.yaml".to_owned(),
+            cron: "0 5 * * 0".to_owned(),
+            inputs: std::collections::BTreeMap::new(),
+            git_ref: None,
+            after: Vec::new(),
+            max_wait: None,
+            settle_pr_prefix: "update-".to_owned(),
+        });
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::SchedulerOwnerNotMonitored { owner, .. }) if owner == "sdr-enthusiasts"
+        ));
+        config.orgs.push("SDR-Enthusiasts".into());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn scheduler_tokens_are_read_per_owner() {
+        let mut token = tempfile::NamedTempFile::new().expect("create temp token");
+        writeln!(token, "  github_pat_dispatch  ").expect("write token");
+        let mut config = Config::default();
+        config
+            .scheduler
+            .token_files
+            .insert("fredsystems".to_owned(), token.path().to_path_buf());
+        let tokens = config.resolve_scheduler_tokens().expect("tokens");
+        assert_eq!(
+            tokens.get("fredsystems").map(String::as_str),
+            Some("github_pat_dispatch")
         );
     }
 

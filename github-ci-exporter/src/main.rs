@@ -1,6 +1,6 @@
 //! Entry point: CLI parsing, tracing setup, and the poll loop.
 
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 use clap::Parser;
 use github_ci_exporter::{
@@ -9,6 +9,7 @@ use github_ci_exporter::{
     flake::NixosClient,
     github::Client,
     metrics::{Metrics, Publisher},
+    scheduler::{self, Engine, GitHubApi, SchedulerHandle, Store},
     server,
 };
 use tokio::signal;
@@ -53,10 +54,15 @@ async fn main() -> anyhow::Result<()> {
     let nixos_client = NixosClient::new(&config.nixos_prometheus_url)?;
 
     if cli.check {
+        if config.scheduler.is_enabled() {
+            config.resolve_scheduler_tokens()?;
+        }
         info!(
             orgs = ?config.orgs,
             interval = ?config.interval,
             listen = %config.listen,
+            scheduler = config.scheduler.mode.as_str(),
+            scheduler_jobs = config.scheduler.jobs.len(),
             "configuration valid"
         );
         return Ok(());
@@ -87,10 +93,17 @@ async fn main() -> anyhow::Result<()> {
         info!("shutdown signal received");
     };
 
+    let scheduler = start_scheduler(&config, &publisher)?;
+
     // The poll loop and the HTTP server are peers: the server owns the
     // shutdown signal, and the loop exits when the server does. This keeps
     // metrics being served while a slow collection cycle is in flight.
-    let mut server = tokio::spawn(server::serve(config.listen, publisher.clone(), shutdown));
+    let mut server = tokio::spawn(server::serve(
+        config.listen,
+        publisher.clone(),
+        scheduler,
+        shutdown,
+    ));
 
     let mut cache = WorkflowCache::default();
     let mut ticker = tokio::time::interval(config.interval);
@@ -128,4 +141,35 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Starts the dispatch scheduler on its own task, if it is enabled.
+///
+/// Each owner gets its own client and token. The scheduler's clients are
+/// separate from the collector's so the write-capable tokens are never used
+/// for, or rate-limited by, the collector's reads.
+fn start_scheduler(
+    config: &Config,
+    publisher: &Publisher,
+) -> anyhow::Result<Option<SchedulerHandle>> {
+    if !config.scheduler.is_enabled() {
+        return Ok(None);
+    }
+    let mut clients = HashMap::new();
+    for (owner, token) in config.resolve_scheduler_tokens()? {
+        let client = Client::new(&token, &config.github_api_url, &config.github_graphql_url)?;
+        clients.insert(owner, client);
+    }
+    let store = Store::load(&config.state_dir.join("scheduler.json"));
+    let engine = Engine::new(config.scheduler.clone(), GitHubApi::new(clients), store);
+    info!(
+        mode = config.scheduler.mode.as_str(),
+        jobs = config.scheduler.jobs.len(),
+        "starting workflow scheduler"
+    );
+    Ok(Some(scheduler::spawn(
+        engine,
+        publisher.clone(),
+        config.scheduler.tick,
+    )))
 }

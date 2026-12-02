@@ -14,6 +14,7 @@ use crate::{
         SkipLabels, WorkflowEnabledLabels, WorkflowLabels, WorkflowStateLabels, author_label,
     },
     model::{PullRef, Repo, RepoIndex, SkipReason},
+    scheduler::SchedulerConfig,
 };
 
 /// GraphQL requests a full cycle needs: discovery pages plus batched activity
@@ -670,7 +671,7 @@ async fn resolve_monitored(
         }
         // Trigger lists must be resolved before the workflow set is cached,
         // because the run reducer reads them from the cache.
-        let resolved = resolve_definitions(client, &repo, &mut workflows).await;
+        let resolved = resolve_definitions(client, &repo, &mut workflows, &config.scheduler).await;
 
         if let Some(previous) = cache.workflows.get(&key) {
             carry_forward_triggers(&mut workflows, previous);
@@ -758,11 +759,17 @@ async fn resolve_definitions(
     client: &Client,
     repo: &Repo,
     workflows: &mut [rest::Workflow],
+    scheduler: &SchedulerConfig,
 ) -> HashMap<String, i64> {
     let mut intervals = HashMap::new();
+    let full_name = repo.full_name();
     for workflow in workflows.iter_mut() {
         match rest::fetch_workflow_definition(client, repo, &workflow.path).await {
-            Ok(definition) => {
+            Ok(mut definition) => {
+                merge_scheduled(
+                    &mut definition,
+                    &scheduler.crons_for(&full_name, &workflow.path),
+                );
                 if let Some(interval) = expected_interval_seconds(&definition.crons) {
                     intervals.insert(workflow.path.clone(), interval);
                 }
@@ -777,6 +784,33 @@ async fn resolve_definitions(
         }
     }
     intervals
+}
+
+/// Folds the dispatch scheduler's crons for a workflow into its definition.
+///
+/// A workflow moved from GitHub's `schedule:` to the scheduler declares only
+/// `workflow_dispatch`, which [`rest::Workflow::default_branch_signal`] reads
+/// as on-demand: no cadence, no staleness, no expected interval. That is
+/// exactly backwards -- these are the workflows whose cadence matters most --
+/// so the scheduler's crons stand in for the removed block. `schedule` is
+/// added to the triggers as well, which is what makes the workflow cadenced;
+/// it admits only `schedule` runs, which a workflow whose block was just
+/// removed legitimately still has in its history.
+///
+/// Applied after the `ETag`-cached projection, not inside it, so a change to
+/// the job list takes effect on the next cycle without a cache format bump.
+fn merge_scheduled(definition: &mut rest::WorkflowDefinition, scheduled: &[&str]) {
+    if scheduled.is_empty() {
+        return;
+    }
+    for cron in scheduled {
+        if !definition.crons.iter().any(|existing| existing == cron) {
+            definition.crons.push((*cron).to_owned());
+        }
+    }
+    if !definition.triggers.is_empty() && !definition.triggers.iter().any(|t| t == "schedule") {
+        definition.triggers.push("schedule".to_owned());
+    }
 }
 
 /// Publishes issue and pull-request state.
@@ -1095,8 +1129,7 @@ pub fn expected_interval_seconds(crons: &[String]) -> Option<i64> {
 /// never touches the system's tzdata, which matters under the service's
 /// minimal systemd sandbox.
 fn longest_gap_seconds(expression: &str) -> Option<i64> {
-    let normalised = expand_wrapping_day_of_week_range(expression);
-    let cron: croner::Cron = normalised.as_deref().unwrap_or(expression).parse().ok()?;
+    let cron = parse_github_cron(expression)?;
 
     let anchor = Timestamp::from_second(0).ok()?;
     let horizon = anchor
@@ -1129,6 +1162,21 @@ fn longest_gap_seconds(expression: &str) -> Option<i64> {
     }
 
     (longest > 0).then_some(longest)
+}
+
+/// Parses a 5-field cron expression with GitHub Actions' semantics.
+///
+/// Shared by the staleness interval above and by the dispatch scheduler, so
+/// the two can never disagree about when a schedule fires. Returns `None` for
+/// anything `croner` rejects; `croner` also accepts the `L` (last day of the
+/// month) extension, which GitHub's own scheduler does not, and which the
+/// dispatch scheduler relies on.
+pub(crate) fn parse_github_cron(expression: &str) -> Option<croner::Cron> {
+    if expression.split_whitespace().count() != 5 {
+        return None;
+    }
+    let normalised = expand_wrapping_day_of_week_range(expression);
+    normalised.as_deref().unwrap_or(expression).parse().ok()
 }
 
 /// Rewrites a day-of-week field's reversed numeric range (`5-1` for
@@ -1211,6 +1259,74 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    fn dispatch_only() -> rest::WorkflowDefinition {
+        rest::WorkflowDefinition {
+            crons: Vec::new(),
+            triggers: vec!["workflow_dispatch".to_owned()],
+        }
+    }
+
+    fn workflow_with(triggers: Vec<String>) -> rest::Workflow {
+        rest::Workflow {
+            id: 1,
+            name: "update-flakes".to_owned(),
+            path: ".github/workflows/update-flakes.yaml".to_owned(),
+            state: rest::WorkflowState::Active,
+            triggers,
+        }
+    }
+
+    #[test]
+    fn a_scheduler_owned_workflow_stays_cadenced_after_its_schedule_block_is_removed() {
+        // Without the merge, a dispatch-only workflow reads as on-demand: no
+        // staleness, no interval, and GitHubScheduledWorkflowStale goes blind
+        // to exactly the workflows the scheduler is there to keep running.
+        let before = dispatch_only();
+        assert_eq!(
+            workflow_with(before.triggers).default_branch_signal(),
+            rest::DefaultBranchSignal::OnDemand
+        );
+
+        let mut merged = dispatch_only();
+        merge_scheduled(&mut merged, &["0 5 * * 0"]);
+        assert_eq!(merged.crons, ["0 5 * * 0"]);
+        assert_eq!(expected_interval_seconds(&merged.crons), Some(604_800));
+        assert_eq!(
+            workflow_with(merged.triggers).default_branch_signal(),
+            rest::DefaultBranchSignal::Cadenced
+        );
+    }
+
+    #[test]
+    fn merging_is_idempotent_while_the_schedule_block_is_still_present() {
+        let mut definition = rest::WorkflowDefinition {
+            crons: vec!["0 5 * * 0".to_owned()],
+            triggers: vec!["schedule".to_owned(), "workflow_dispatch".to_owned()],
+        };
+        merge_scheduled(&mut definition, &["0 5 * * 0"]);
+        assert_eq!(definition.crons, ["0 5 * * 0"]);
+        assert_eq!(definition.triggers, ["schedule", "workflow_dispatch"]);
+    }
+
+    #[test]
+    fn an_unparsed_definition_is_left_permissive() {
+        // Empty triggers mean "lookup failed, accept any event". Adding
+        // `schedule` would narrow that to one event and hide the repository's
+        // other runs.
+        let mut definition = rest::WorkflowDefinition::default();
+        merge_scheduled(&mut definition, &["0 5 * * 0"]);
+        assert_eq!(definition.triggers, Vec::<String>::new());
+        assert_eq!(definition.crons, ["0 5 * * 0"]);
+    }
+
+    #[test]
+    fn nothing_scheduled_changes_nothing() {
+        let mut definition = dispatch_only();
+        merge_scheduled(&mut definition, &[]);
+        assert_eq!(definition.triggers, ["workflow_dispatch"]);
+        assert_eq!(definition.crons, Vec::<String>::new());
+    }
 
     #[test]
     fn daily_cron_yields_86400_seconds() {

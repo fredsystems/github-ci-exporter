@@ -1,0 +1,146 @@
+//! Runs the [`Engine`] on its own task and exposes it to the HTTP server.
+//!
+//! The engine is owned by one task and never shared: the server talks to it
+//! through a channel ([`SchedulerHandle::fire`]) and reads the snapshot the
+//! loop publishes after every tick. A slow tick -- many runs to poll -- can
+//! therefore delay a fire request, but can never block `/metrics`.
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use jiff::Timestamp;
+use tokio::sync::{mpsc, oneshot};
+use tracing::warn;
+
+use super::{
+    api::SchedulerApi,
+    engine::{Engine, FireError, IndexedRepo, Snapshot},
+    state::TaskKey,
+};
+use crate::metrics::Publisher;
+
+/// How long the fire endpoint waits for the engine to accept a request. A
+/// tick in progress has to finish first.
+const FIRE_REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+type FireRequest = (TaskKey, oneshot::Sender<Result<(), FireError>>);
+
+/// The server's view of a running scheduler.
+#[derive(Debug, Clone)]
+pub struct SchedulerHandle {
+    snapshot: Arc<Mutex<Option<Arc<Snapshot>>>>,
+    fires: mpsc::Sender<FireRequest>,
+}
+
+/// Why a fire request was not accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FireRejection {
+    #[error(transparent)]
+    Engine(#[from] FireError),
+    #[error("the scheduler did not answer in time")]
+    Timeout,
+    #[error("the scheduler is not running")]
+    Stopped,
+}
+
+impl SchedulerHandle {
+    /// The snapshot from the most recent tick, if one has completed.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
+        self.snapshot.lock().ok().and_then(|s| s.clone())
+    }
+
+    /// Asks the engine to fire `key` now.
+    ///
+    /// # Errors
+    /// [`FireRejection`] if the engine refused it, did not answer, or is gone.
+    pub async fn fire(&self, key: TaskKey) -> Result<(), FireRejection> {
+        let (reply, answer) = oneshot::channel();
+        self.fires
+            .send((key, reply))
+            .await
+            .map_err(|_| FireRejection::Stopped)?;
+        match tokio::time::timeout(FIRE_REPLY_TIMEOUT, answer).await {
+            Ok(Ok(result)) => result.map_err(FireRejection::from),
+            Ok(Err(_)) => Err(FireRejection::Stopped),
+            Err(_) => Err(FireRejection::Timeout),
+        }
+    }
+}
+
+/// Spawns the scheduler loop and returns the handle to it.
+pub fn spawn<A: SchedulerApi + 'static>(
+    engine: Engine<A>,
+    publisher: Publisher,
+    tick: Duration,
+) -> SchedulerHandle {
+    let snapshot = Arc::new(Mutex::new(None));
+    let (fires, requests) = mpsc::channel(16);
+    tokio::spawn(run(
+        engine,
+        publisher,
+        requests,
+        Arc::clone(&snapshot),
+        tick,
+    ));
+    SchedulerHandle { snapshot, fires }
+}
+
+async fn run<A: SchedulerApi>(
+    mut engine: Engine<A>,
+    publisher: Publisher,
+    mut requests: mpsc::Receiver<FireRequest>,
+    snapshot: Arc<Mutex<Option<Arc<Snapshot>>>>,
+    tick: Duration,
+) {
+    let mut ticker = tokio::time::interval(tick);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            request = requests.recv() => {
+                let Some((key, reply)) = request else {
+                    // Every handle is gone, so the server has stopped.
+                    return;
+                };
+                let result = engine.request_fire(&key);
+                if reply.send(result).is_err() {
+                    warn!("fire requester went away before the reply");
+                }
+                // Accepted or not, tick now: an accepted fire should
+                // dispatch immediately rather than at the next minute.
+            }
+        }
+
+        let now = Timestamp::now();
+        let index = indexed_repos(&publisher);
+        engine.refresh_tasks(now, index.as_deref()).await;
+        engine.tick(now).await;
+
+        let current = Arc::new(engine.snapshot(now));
+        publisher.publish_scheduler(super::metrics::render(&current));
+        if let Ok(mut slot) = snapshot.lock() {
+            *slot = Some(current);
+        }
+    }
+}
+
+/// The collector's discovery result, once it has completed a sweep.
+fn indexed_repos(publisher: &Publisher) -> Option<Vec<IndexedRepo>> {
+    let index = publisher.repo_index();
+    index.generated_at?;
+    Some(
+        index
+            .repos
+            .iter()
+            .map(|entry| IndexedRepo {
+                owner: entry.owner.clone(),
+                name: entry.name.clone(),
+                archived: entry.archived,
+            })
+            .collect(),
+    )
+}
