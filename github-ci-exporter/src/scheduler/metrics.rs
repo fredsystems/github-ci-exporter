@@ -17,9 +17,15 @@ use super::{
     state::{Outcome, Phase},
 };
 
+/// Per-task labels.
+///
+/// The scheduler job is `scheduler_job`, not `job`: Prometheus attaches its
+/// own `job` target label to every scraped series, and a clashing exposed
+/// label is silently renamed to `exported_job`, which no rule would think to
+/// select on.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct TaskLabels {
-    job: String,
+    scheduler_job: String,
     org: String,
     repo: String,
     workflow: String,
@@ -27,7 +33,7 @@ struct TaskLabels {
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct TaskValueLabels {
-    job: String,
+    scheduler_job: String,
     org: String,
     repo: String,
     workflow: String,
@@ -46,7 +52,7 @@ struct OwnerLabels {
 
 fn labels(task: &TaskSnapshot) -> TaskLabels {
     TaskLabels {
-        job: task.job.clone(),
+        scheduler_job: task.job.clone(),
         org: task.owner.clone(),
         repo: task.repo.clone(),
         workflow: task.workflow.clone(),
@@ -55,7 +61,7 @@ fn labels(task: &TaskSnapshot) -> TaskLabels {
 
 fn valued(task: &TaskSnapshot, value: &str) -> TaskValueLabels {
     TaskValueLabels {
-        job: task.job.clone(),
+        scheduler_job: task.job.clone(),
         org: task.owner.clone(),
         repo: task.repo.clone(),
         workflow: task.workflow.clone(),
@@ -319,9 +325,9 @@ mod tests {
         );
         assert!(text.contains(r#"github_scheduler_in_flight{org="sdr-enthusiasts"} 1"#));
         assert!(text.contains(r#"value="valid"} 1"#));
-        assert!(text.contains(r#"github_scheduler_phase{job="weekly",org="sdr-enthusiasts",repo="docker-tar1090",workflow="update-flakes.yaml",value="tracking"} 1"#));
-        assert!(text.contains(r#"github_scheduler_current_attempts{job="weekly",org="sdr-enthusiasts",repo="docker-tar1090",workflow="update-flakes.yaml"} 2"#));
-        assert!(text.contains(r#"github_scheduler_github_schedule_present{job="weekly",org="sdr-enthusiasts",repo="docker-tar1090",workflow="update-flakes.yaml"} 1"#));
+        assert!(text.contains(r#"github_scheduler_phase{scheduler_job="weekly",org="sdr-enthusiasts",repo="docker-tar1090",workflow="update-flakes.yaml",value="tracking"} 1"#));
+        assert!(text.contains(r#"github_scheduler_current_attempts{scheduler_job="weekly",org="sdr-enthusiasts",repo="docker-tar1090",workflow="update-flakes.yaml"} 2"#));
+        assert!(text.contains(r#"github_scheduler_github_schedule_present{scheduler_job="weekly",org="sdr-enthusiasts",repo="docker-tar1090",workflow="update-flakes.yaml"} 1"#));
         // Every outcome is published, so the one that is no longer current
         // reads 0 rather than vanishing.
         assert!(text.contains(r#"value="success"} 1"#));

@@ -288,7 +288,8 @@ the same response -- see "NixOS channel status" under "Flake input tracking"
 below.
 
 With the scheduler on, a third registry is served alongside. Every per-task
-series is labelled `job`, `org`, `repo`, `workflow`; those marked "+ `value`"
+series is labelled `scheduler_job`, `org`, `repo`, `workflow` (not `job`,
+which Prometheus reserves for the scrape target); those marked "+ `value`"
 are `1` for the current value of that label.
 
 | Metric                                            | Labels       | Meaning                                                     |
