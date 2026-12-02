@@ -15,4 +15,4 @@ pub mod client;
 pub mod graphql;
 pub mod rest;
 
-pub use client::{Client, ClientError, RateLimit, RateLimitResource};
+pub use client::{Client, ClientError, PostResponse, RateLimit, RateLimitResource};

@@ -869,6 +869,41 @@ impl Client {
         }
     }
 
+    /// Issues one POST against the REST API and hands back the raw status and
+    /// body, unclassified.
+    ///
+    /// Deliberately **not** retried, unlike every GET here. The callers are
+    /// non-idempotent writes -- a workflow dispatch, a re-run, a cancel -- and
+    /// a `5xx` or a dropped connection does not mean the write did not land:
+    /// GitHub can create the run and still fail the response. Replaying it
+    /// blindly is how one scheduled occurrence becomes two runs. The caller
+    /// owns the decision, because only it knows how to check whether the first
+    /// attempt took effect.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Transport`] if no response arrived at all,
+    /// [`ClientError::Unauthorized`] on a `401`, or
+    /// [`ClientError::RateLimited`] if the budget is below the reserve. Every
+    /// other status, success or not, is returned as a [`PostResponse`].
+    pub async fn post_json(
+        &self,
+        path: &str,
+        payload: &serde_json::Value,
+    ) -> Result<PostResponse, ClientError> {
+        let url = format!("{}{}", self.api_url, path);
+        self.check_budget(RateLimitResource::Core)?;
+
+        let response = self.http.post(&url).json(payload).send().await?;
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        let status = response.status();
+        self.record_rate_limit(response.headers(), RateLimitResource::Core);
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(ClientError::Unauthorized { status });
+        }
+        let body = response.text().await.unwrap_or_default();
+        Ok(PostResponse { status, body })
+    }
+
     /// Decides whether a response warrants a retry, and after how long.
     fn classify_retry(status: StatusCode, headers: &HeaderMap, attempt: u32) -> Option<Duration> {
         if attempt >= MAX_RETRIES {
@@ -912,6 +947,13 @@ impl Client {
             body: body.chars().take(300).collect(),
         })
     }
+}
+
+/// The unclassified result of [`Client::post_json`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostResponse {
+    pub status: StatusCode,
+    pub body: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1562,6 +1604,63 @@ mod tests {
             .await
             .expect("retry should recover");
         assert_eq!(value["ok"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn post_json_sends_the_body_and_returns_the_raw_status() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/dispatch"))
+            .and(wiremock::matchers::body_json(json!({"ref": "main"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"workflow_run_id": 7})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = client_for(&server);
+        let response = client
+            .post_json("/dispatch", &json!({"ref": "main"}))
+            .await
+            .expect("a 200 is a response, not an error");
+        assert_eq!(response.status, StatusCode::OK);
+        assert!(response.body.contains("workflow_run_id"));
+    }
+
+    #[tokio::test]
+    async fn post_json_never_retries_a_server_error() {
+        // A 5xx on a dispatch does not mean the run was not created. Retrying
+        // here would turn one scheduled occurrence into two runs, so the POST
+        // goes out exactly once and the 500 is handed back to the caller.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/dispatch"))
+            .respond_with(ResponseTemplate::new(502))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = client_for(&server);
+        let response = client
+            .post_json("/dispatch", &json!({}))
+            .await
+            .expect("a 502 is returned, not retried or raised");
+        assert_eq!(response.status, StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn post_json_surfaces_unauthorized_as_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/dispatch"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+
+        let client = client_for(&server);
+        assert!(matches!(
+            client.post_json("/dispatch", &json!({})).await,
+            Err(ClientError::Unauthorized { .. })
+        ));
     }
 
     #[test]
