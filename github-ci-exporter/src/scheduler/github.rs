@@ -81,6 +81,7 @@ fn classify(error: &ClientError) -> ApiError {
             ApiError::Rejected(error.to_string())
         }
         ClientError::Unauthorized { .. } => ApiError::Rejected(error.to_string()),
+        ClientError::RateLimited { .. } => ApiError::NotSent(error.to_string()),
         _ => ApiError::Transient(error.to_string()),
     }
 }
@@ -365,6 +366,9 @@ impl SchedulerApi for GitHubApi {
             Err(ClientError::Unauthorized { status }) => {
                 return DispatchOutcome::Rejected(format!("unauthorized ({status})"));
             }
+            Err(error @ ClientError::RateLimited { .. }) => {
+                return DispatchOutcome::NotSent(error.to_string());
+            }
             Err(error) => return DispatchOutcome::Ambiguous(error.to_string()),
         };
 
@@ -579,6 +583,7 @@ mod tests {
                 DispatchOutcome::Rejected(_) => "rejected",
                 DispatchOutcome::Ambiguous(_) => "ambiguous",
                 DispatchOutcome::Created(_) => "created",
+                DispatchOutcome::NotSent(_) => "not_sent",
             };
             assert_eq!(kind, expected, "status {status}");
         }
@@ -831,6 +836,40 @@ mod tests {
             .await
             .expect("ok");
         assert!(pulls.truncated);
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_refused_by_the_local_budget_is_not_sent_and_says_so() {
+        let server = MockServer::start().await;
+        let future_reset = (Timestamp::now().as_second() + 3600).to_string();
+        Mock::given(method("GET"))
+            .and(path("/repos/fredsystems/x"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-ratelimit-limit", "5000")
+                    .insert_header("x-ratelimit-remaining", "10")
+                    .insert_header("x-ratelimit-reset", future_reset.as_str())
+                    .set_body_json(json!({"default_branch": "main", "archived": false})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let api = api_for(&server);
+        api.repo_info("fredsystems/x")
+            .await
+            .expect("drains the budget");
+        let outcome = api
+            .dispatch("fredsystems/x", "w.yaml", "main", &BTreeMap::new())
+            .await;
+        assert!(
+            matches!(outcome, DispatchOutcome::NotSent(_)),
+            "{outcome:?}"
+        );
     }
 
     fn base64(input: &str) -> String {

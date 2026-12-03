@@ -85,6 +85,11 @@ pub enum Outcome {
     /// The run being followed was deleted. Not redispatched: whoever deleted
     /// it presumably meant to.
     RunMissing,
+    /// GitHub could not be asked whether a run exists for so long that the
+    /// occurrence was abandoned. Not redispatched, since a run may exist;
+    /// not reported as success or as GitHub skipping it, since neither is
+    /// known.
+    Unresolved,
 }
 
 impl Outcome {
@@ -100,10 +105,11 @@ impl Outcome {
             Self::ObservedGithubRun => "observed_github_run",
             Self::ObservedNothing => "observed_nothing",
             Self::RunMissing => "run_missing",
+            Self::Unresolved => "unresolved",
         }
     }
 
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Success,
         Self::Failure,
         Self::Cancelled,
@@ -113,6 +119,7 @@ impl Outcome {
         Self::ObservedGithubRun,
         Self::ObservedNothing,
         Self::RunMissing,
+        Self::Unresolved,
     ];
 }
 
@@ -178,10 +185,16 @@ pub enum Phase {
     /// was accepted, and a run that started in the meantime is followed
     /// rather than replaced. `refused` records that GitHub definitively
     /// refused the cancel, after which it is not asked again -- only polled.
+    ///
+    /// Bounded by `since`: a run that is still queued `queued_timeout` after
+    /// the cancel -- refused, or accepted and ignored -- ends the occurrence as
+    /// given up rather than holding its slot forever.
     Cancelling {
         run_id: u64,
         #[serde(default)]
         refused: bool,
+        #[serde(default)]
+        since: Option<Timestamp>,
     },
     /// A re-run of failed jobs was requested without a clear answer. The run
     /// is polled for `next_attempt`; nothing else is written until that

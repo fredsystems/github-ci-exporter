@@ -1388,14 +1388,14 @@ async fn jobs_sharing_a_workflow_never_adopt_each_others_runs() {
 async fn an_adopted_run_dates_the_dependency_watermark_from_its_own_start() {
     let (mut engine, fake) = engine(Mode::Live, ordered_jobs());
     step(&mut engine, &fake, at("2026-12-31T11:00:00Z")).await;
-    let started = at("2026-12-31T11:58:00Z");
+    let started = at("2026-12-31T12:00:05Z");
     fake.add_run(
         "fredsystems/pre-commit-checks",
         "schedule",
         RunStatus::InProgress,
         started,
     );
-    step(&mut engine, &fake, at(MONTH_END)).await;
+    step(&mut engine, &fake, at("2026-12-31T12:00:40Z")).await;
     assert_eq!(fake.dispatch_count(), 0, "adopted");
     assert_eq!(
         state(&engine, "precommit", "fredsystems/pre-commit-checks").last_started_at,
@@ -1879,4 +1879,167 @@ async fn last_tick_reports_when_the_tick_finished() {
         engine.snapshot(at(DUE)).last_tick,
         Some(at("2026-12-06T05:04:00Z"))
     );
+}
+
+// ---------------------------------------------------------------------------
+// Adversarial review.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_belated_scheduled_run_from_an_earlier_tick_is_not_credited_to_this_one() {
+    let (mut engine, fake) = engine(
+        Mode::Live,
+        vec![job("hourly", &["fredsystems/nixos"], "0 * * * *")],
+    );
+    step(&mut engine, &fake, at("2026-12-06T04:30:00Z")).await;
+    // GitHub fires its 05:00 tick at 05:40; it is still running at 06:00.
+    fake.add_run(
+        "fredsystems/nixos",
+        "schedule",
+        RunStatus::InProgress,
+        at("2026-12-06T05:40:00Z"),
+    );
+    step(&mut engine, &fake, at("2026-12-06T06:00:00Z")).await;
+    assert_eq!(fake.dispatch_count(), 1, "06:00 gets its own run");
+}
+
+#[tokio::test]
+async fn a_failed_save_while_adopting_spends_nothing_and_forgets_nothing() {
+    let blocker = tempfile::NamedTempFile::new().expect("file");
+    let path = blocker.path().join("scheduler.json");
+    let fake = Arc::new(Fake::default());
+    let mut engine = build(
+        config(
+            Mode::Live,
+            vec![job("weekly", &["fredsystems/nixos"], "0 5 * * 0")],
+        ),
+        &fake,
+        Store::load(&path),
+    );
+    step(&mut engine, &fake, at(BEFORE)).await;
+    fake.add_run(
+        "fredsystems/nixos",
+        "schedule",
+        RunStatus::InProgress,
+        at("2026-12-06T05:00:05Z"),
+    );
+    step(&mut engine, &fake, at("2026-12-06T05:00:10Z")).await;
+    let current = state(&engine, "weekly", "fredsystems/nixos")
+        .current
+        .clone()
+        .expect("still due");
+    assert_eq!(current.attempts, 0);
+    assert_eq!(current.phase, Phase::Waiting);
+    assert_eq!(fake.dispatch_count(), 0);
+}
+
+#[tokio::test]
+async fn a_run_that_stays_queued_after_a_refused_cancel_releases_its_slot() {
+    let (mut engine, fake) = dispatched_one(Mode::Live).await;
+    fake.with(|s| s.cancel = CancelBehaviour::Refused);
+    step(&mut engine, &fake, at("2026-12-06T05:46:00Z")).await;
+    step(&mut engine, &fake, at("2026-12-06T06:30:00Z")).await;
+    assert!(
+        state(&engine, "weekly", "fredsystems/nixos")
+            .current
+            .is_some(),
+        "within the queue timeout it is still waited on"
+    );
+    step(&mut engine, &fake, at("2026-12-06T06:32:00Z")).await;
+    let state = state(&engine, "weekly", "fredsystems/nixos");
+    assert_eq!(state.last_outcome, Some(Outcome::GaveUp));
+    assert!(state.current.is_none());
+    assert_eq!(
+        fake.dispatch_count(),
+        1,
+        "not redispatched: the run may yet go"
+    );
+}
+
+#[tokio::test]
+async fn an_ignored_cancel_is_bounded_the_same_way() {
+    let (mut engine, fake) = dispatched_one(Mode::Live).await;
+    fake.with(|s| s.cancel = CancelBehaviour::Ignored);
+    step(&mut engine, &fake, at("2026-12-06T05:46:00Z")).await;
+    step(&mut engine, &fake, at("2026-12-06T06:32:00Z")).await;
+    assert_eq!(
+        state(&engine, "weekly", "fredsystems/nixos").last_outcome,
+        Some(Outcome::GaveUp)
+    );
+}
+
+#[tokio::test]
+async fn a_listing_that_never_recovers_ends_locating_as_unresolved() {
+    let (mut engine, fake) = engine(
+        Mode::Live,
+        vec![job("weekly", &["fredsystems/nixos"], "0 5 * * 0")],
+    );
+    fake.with(|s| {
+        s.dispatch_script
+            .push_back(DispatchOutcome::Ambiguous("502".to_owned()));
+    });
+    step(&mut engine, &fake, at(BEFORE)).await;
+    step(&mut engine, &fake, at(DUE)).await;
+    fake.with(|s| s.listing_down = true);
+    step(&mut engine, &fake, at("2026-12-06T06:59:00Z")).await;
+    assert!(
+        state(&engine, "weekly", "fredsystems/nixos")
+            .current
+            .is_some(),
+        "inside the give-up window it keeps waiting"
+    );
+    step(&mut engine, &fake, at("2026-12-06T07:01:00Z")).await;
+    let state = state(&engine, "weekly", "fredsystems/nixos");
+    assert_eq!(state.last_outcome, Some(Outcome::Unresolved));
+    assert_eq!(
+        fake.dispatch_count(),
+        1,
+        "never redispatched without evidence"
+    );
+}
+
+#[tokio::test]
+async fn a_dry_run_observation_that_can_never_look_ends_as_unresolved() {
+    let (mut engine, fake) = engine(
+        Mode::DryRun,
+        vec![job("hourly", &["fredsystems/nixos"], "17 * * * *")],
+    );
+    step(&mut engine, &fake, at("2026-12-06T04:00:00Z")).await;
+    step(&mut engine, &fake, at("2026-12-06T04:17:00Z")).await;
+    fake.with(|s| s.listing_down = true);
+    // The window closes at 05:17; two hours past it, it is abandoned.
+    step(&mut engine, &fake, at("2026-12-06T07:18:00Z")).await;
+    assert_eq!(
+        state(&engine, "hourly", "fredsystems/nixos").last_outcome,
+        Some(Outcome::Unresolved)
+    );
+}
+
+#[tokio::test]
+async fn a_dispatch_held_back_by_the_local_rate_limit_spends_no_attempt() {
+    let (mut engine, fake) = engine(
+        Mode::Live,
+        vec![job("weekly", &["fredsystems/nixos"], "0 5 * * 0")],
+    );
+    fake.with(|s| {
+        s.dispatch_script
+            .push_back(DispatchOutcome::NotSent("reserve".to_owned()));
+    });
+    step(&mut engine, &fake, at(BEFORE)).await;
+    step(&mut engine, &fake, at(DUE)).await;
+    let current = state(&engine, "weekly", "fredsystems/nixos")
+        .current
+        .clone()
+        .expect("still due");
+    assert_eq!(current.attempts, 0);
+    assert_eq!(current.phase, Phase::Waiting);
+    step(&mut engine, &fake, at("2026-12-06T05:01:00Z")).await;
+    assert!(matches!(
+        state(&engine, "weekly", "fredsystems/nixos")
+            .current
+            .as_ref()
+            .expect("running")
+            .phase,
+        Phase::Tracking { .. }
+    ));
 }

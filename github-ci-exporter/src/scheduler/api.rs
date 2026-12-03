@@ -25,6 +25,11 @@ pub enum ApiError {
     /// gone is a terminal fact about it, not a refusal to answer.
     #[error("not found: {0}")]
     NotFound(String),
+    /// Refused locally, before any request went out: the rate-limit
+    /// budget is below its reserve. Certain to have had no effect, so it
+    /// costs no attempt and needs no reconciliation.
+    #[error("not sent: {0}")]
+    NotSent(String),
 }
 
 /// What validation needs to know about a repository.
@@ -114,6 +119,9 @@ pub enum DispatchOutcome {
     /// limit. The run **may** have been created, so the engine looks for it
     /// before dispatching again.
     Ambiguous(String),
+    /// Refused locally before the request went out -- see
+    /// [`ApiError::NotSent`]. Nothing happened at GitHub.
+    NotSent(String),
 }
 
 /// An open pull request, for deciding whether an upstream job has settled.
