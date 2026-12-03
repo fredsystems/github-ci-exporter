@@ -95,6 +95,23 @@ impl RateLimit {
         self.remaining >= needed.saturating_add(reserve)
     }
 
+    /// As [`Self::can_afford`], but a bucket whose reset time has passed is
+    /// always affordable.
+    ///
+    /// The snapshot is only ever refreshed by a response's headers. Once it
+    /// drops below the reserve, refusing every request means no response ever
+    /// arrives to refresh it -- so without this, a drained bucket stays
+    /// "drained" forever after GitHub has refilled it, and every cycle (and
+    /// every scheduler dispatch) is skipped until the process restarts. A
+    /// `reset_at` of 0 means the header was absent, which is not a reset.
+    #[must_use]
+    pub const fn can_afford_at(&self, needed: u64, reserve: u64, now: i64) -> bool {
+        if self.reset_at > 0 && now >= self.reset_at {
+            return true;
+        }
+        self.can_afford(needed, reserve)
+    }
+
     /// Seconds until this bucket resets, relative to `now`.
     #[must_use]
     pub const fn reset_in_secs(&self, now: i64) -> i64 {
@@ -416,7 +433,11 @@ impl Client {
     /// respecting the configured reserve.
     #[must_use]
     pub fn can_afford(&self, resource: RateLimitResource, needed: u64) -> bool {
-        self.rate_limit(resource).can_afford(needed, self.reserve)
+        self.rate_limit(resource).can_afford_at(
+            needed,
+            self.reserve,
+            jiff::Timestamp::now().as_second(),
+        )
     }
 
     /// Records that a planned request was abandoned due to budget pressure.
@@ -1433,6 +1454,67 @@ mod tests {
         };
         assert!(limit.can_afford(49, 250), "300 covers 49 plus 250 reserve");
         assert!(!limit.can_afford(51, 250), "300 cannot cover 51 plus 250");
+    }
+
+    #[test]
+    fn a_drained_bucket_is_affordable_again_once_its_reset_has_passed() {
+        let drained = RateLimit {
+            limit: 5000,
+            remaining: 10,
+            used: 4990,
+            reset_at: 1_000,
+        };
+        assert!(
+            !drained.can_afford_at(1, 250, 999),
+            "still drained before the reset"
+        );
+        assert!(
+            drained.can_afford_at(1, 250, 1_000),
+            "after the reset a request must go out to refresh the snapshot"
+        );
+
+        let no_reset_header = RateLimit {
+            reset_at: 0,
+            ..drained
+        };
+        assert!(
+            !no_reset_header.can_afford_at(1, 250, 5_000),
+            "a missing reset header is not a reset"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_recovers_from_a_drained_bucket_after_the_reset() {
+        // Regression: the guard refused every request once below the reserve,
+        // so no response ever refreshed the snapshot and the client stayed
+        // blocked after GitHub had refilled the bucket.
+        let server = MockServer::start().await;
+        let past_reset = (jiff::Timestamp::now().as_second() - 10).to_string();
+        Mock::given(method("GET"))
+            .and(path("/drain"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-ratelimit-limit", "5000")
+                    .insert_header("x-ratelimit-remaining", "5")
+                    .insert_header("x-ratelimit-reset", past_reset.as_str())
+                    .set_body_json(json!({})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/after"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": 1})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = client_for(&server);
+        let _: (serde_json::Value, _) = client.get_cached("/drain", identity).await.expect("ok");
+        let (value, _): (serde_json::Value, _) = client
+            .get_cached("/after", identity)
+            .await
+            .expect("a past reset must let the request through");
+        assert_eq!(value["ok"], json!(1));
     }
 
     #[test]
