@@ -653,13 +653,17 @@ What it does beyond firing on time:
 - **Spreading.** At most `max_in_flight_per_owner` dispatched runs are
   unfinished per owner. GitHub's limit is on concurrent jobs, so the throttle
   is on concurrency, not on a time window.
-- **No duplicates.** Before a first dispatch, GitHub's own scheduled run of the
-  workflow, if one is queued or in progress on the job's ref, is adopted
-  instead -- but only for a job with no inputs, since a scheduled run uses the
-  input defaults, and not where two jobs share the workflow in that
-  repository. A dispatched run's inputs are not visible, so one is never
-  adopted. Only one dispatch per workflow and repository is ever awaiting
-  identification at a time. Every write is preceded by a persisted record of its
+- **No duplicates.** A job with `adopt_scheduled_runs = true` lets GitHub's own
+  scheduled run, if one started on the job's ref at or after the due time,
+  stand in for its dispatch while the file still has its `schedule:` block.
+  It is off by default, because a scheduled run gets no `inputs` context and
+  a workflow can branch on its trigger, so the two are only equivalent where
+  the workflow says so; it never applies to a manual fire, or where two jobs
+  share the workflow in one repository. A dispatched run's inputs are not
+  visible, so one is never adopted. Only one dispatch per workflow and
+  repository is ever awaiting identification at a time, and a run another
+  task owns -- including one it just finished -- is never claimed. Every
+  write (dispatch, re-run, cancel) is preceded by a persisted record of its
   intent, so a crash mid-request is reconciled on restart rather than
   repeated. Dispatches go out with `return_run_details`; one that fails
   ambiguously (a `5xx` may still have created the run) is resolved by looking
@@ -707,6 +711,11 @@ owner, with Actions read and write, Contents read, Pull requests read, and
 Metadata read, is sufficient. State is persisted to `scheduler.json` in
 `state_dir`, so a restart resumes runs in flight rather than dispatching them
 again.
+
+The tokens do not bring extra API budget: GitHub's REST allowance is per
+user, so these, the collector's token, and anything else of the same
+account share one 5000/hour. Every client reads the shared figure from
+response headers, so the reserve holds whichever of them spends it.
 
 ## Configuration
 
