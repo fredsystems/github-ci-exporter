@@ -307,7 +307,7 @@ are `1` for the current value of that label.
 | `github_scheduler_waiting_on_dependency`          | task         | `1` while held back by `after`                              |
 | `github_scheduler_last_start_timestamp_seconds`   | task         | last dispatch (or would-be dispatch, in dry run)            |
 | `github_scheduler_last_finish_timestamp_seconds`  | task         | when the last occurrence ended                              |
-| `github_scheduler_last_outcome`                   | task + value | `success`, `failure`, `cancelled`, `gave_up`, `rejected`, `missed`, `observed_github_run`, `observed_nothing`, `run_missing` |
+| `github_scheduler_last_outcome`                   | task + value | `success`, `failure`, `cancelled`, `gave_up`, `rejected`, `missed`, `observed_github_run`, `observed_nothing`, `run_missing`, `unresolved` |
 | `github_scheduler_last_lateness_seconds`          | task         | start minus due time                                        |
 | `github_scheduler_last_attempts`                  | task         | attempts the last occurrence used                           |
 | `github_scheduler_github_lag_seconds`             | task         | dry run: how late GitHub's own run was created              |
@@ -672,8 +672,13 @@ What it does beyond firing on time:
   with `rerun-failed-jobs`, keeping the matrix entries that passed. A run whose
   own code failed is reported and not retried. A run stuck in the queue keeps
   its slot after it is asked to cancel until GitHub confirms it stopped, and is
-  followed instead if it started meanwhile; a run held for deployment approval
-  is never treated as stuck.
+  followed instead if it started meanwhile; one still queued `queued_timeout`
+  after the cancel ends as `gave_up`. A run held for deployment approval is
+  never treated as stuck.
+- **Bounded waiting.** An occurrence that cannot be resolved because GitHub
+  keeps failing to answer -- a run listing down for two hours -- ends as
+  `unresolved` rather than holding its slot forever. It is not redispatched,
+  since a run may exist.
 - **Staleness still works.** Once a workflow's `schedule:` block is removed,
   the collector takes the scheduler's cron in its place, so
   `github_workflow_expected_interval_seconds` and the staleness alert keep
