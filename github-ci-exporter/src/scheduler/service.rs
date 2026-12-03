@@ -11,15 +11,18 @@ use std::{
 };
 
 use jiff::Timestamp;
-use tokio::sync::{mpsc, oneshot};
-use tracing::warn;
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
+use tracing::{info, warn};
 
 use super::{
     api::SchedulerApi,
     engine::{Engine, FireError, IndexedRepo, Snapshot},
     state::TaskKey,
 };
-use crate::metrics::Publisher;
+use crate::{lifecycle::Shutdown, metrics::Publisher};
 
 /// How long the fire endpoint waits for the engine to accept a request. A
 /// tick in progress has to finish first.
@@ -75,22 +78,28 @@ impl SchedulerHandle {
     }
 }
 
-/// Spawns the scheduler loop and returns the handle to it.
+/// Spawns the scheduler loop and returns the handle to it, and the task
+/// itself so shutdown can wait for it.
+///
+/// The loop stops when `shutdown` is requested. A tick already in progress
+/// finishes first; none starts after.
 pub fn spawn<A: SchedulerApi + 'static>(
     engine: Engine<A>,
     publisher: Publisher,
     tick: Duration,
-) -> SchedulerHandle {
+    shutdown: Shutdown,
+) -> (SchedulerHandle, JoinHandle<()>) {
     let snapshot = Arc::new(Mutex::new(None));
     let (fires, requests) = mpsc::channel(16);
-    tokio::spawn(run(
+    let task = tokio::spawn(run(
         engine,
         publisher,
         requests,
         Arc::clone(&snapshot),
         tick,
+        shutdown,
     ));
-    SchedulerHandle { snapshot, fires }
+    (SchedulerHandle { snapshot, fires }, task)
 }
 
 async fn run<A: SchedulerApi>(
@@ -99,13 +108,21 @@ async fn run<A: SchedulerApi>(
     mut requests: mpsc::Receiver<FireRequest>,
     snapshot: Arc<Mutex<Option<Arc<Snapshot>>>>,
     tick: Duration,
+    shutdown: Shutdown,
 ) {
     let mut ticker = tokio::time::interval(tick);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        // Requests ahead of the ticker: a pass that overruns the tick leaves
+        // the ticker ready every time, and would starve them into timeouts.
+        // Every iteration ends in a pass, so the ticker cannot be starved.
         tokio::select! {
-            _ = ticker.tick() => {}
+            biased;
+            () = shutdown.requested() => {
+                info!("workflow scheduler stopped");
+                return;
+            }
             request = requests.recv() => {
                 let Some((key, reply)) = request else {
                     // Every handle is gone, so the server has stopped.
@@ -125,6 +142,7 @@ async fn run<A: SchedulerApi>(
                 // Accepted or not, tick now: an accepted fire should
                 // dispatch immediately rather than at the next minute.
             }
+            _ = ticker.tick() => {}
         }
 
         let now = Timestamp::now();

@@ -1,6 +1,6 @@
 //! Entry point: CLI parsing, tracing setup, and the poll loop.
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 use clap::Parser;
 use github_ci_exporter::{
@@ -8,11 +8,12 @@ use github_ci_exporter::{
     config::Config,
     flake::NixosClient,
     github::Client,
+    lifecycle::{self, Cycle, Drained, Shutdown},
     metrics::{Metrics, Publisher},
     scheduler::{self, Engine, GitHubApi, SchedulerHandle, Store},
     server,
 };
-use tokio::signal;
+use tokio::{signal, task::JoinHandle};
 use tracing::{error, info, warn};
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
@@ -73,74 +74,133 @@ async fn main() -> anyhow::Result<()> {
     let (metrics, prom_registry) = Metrics::new();
     let publisher = Publisher::new(metrics, prom_registry);
 
-    let shutdown = async {
-        let ctrl_c = async {
-            signal::ctrl_c().await.ok();
-        };
-        #[cfg(unix)]
-        let terminate = async {
-            if let Ok(mut sig) = signal::unix::signal(signal::unix::SignalKind::terminate()) {
-                sig.recv().await;
-            }
-        };
-        #[cfg(not(unix))]
-        let terminate = std::future::pending::<()>();
-
-        tokio::select! {
-            () = ctrl_c => {},
-            () = terminate => {},
+    // One signal stops everything: SIGTERM/SIGINT, or the server failing.
+    let (trigger, shutdown) = lifecycle::channel();
+    tokio::spawn({
+        let trigger = trigger.clone();
+        async move {
+            termination_signal().await;
+            info!("shutdown signal received");
+            trigger.trigger();
         }
-        info!("shutdown signal received");
+    });
+
+    let (scheduler, scheduler_task) = start_scheduler(&config, &publisher, &shutdown)?.unzip();
+
+    // The server runs beside the poll loop so metrics keep being served
+    // while a slow collection cycle is in flight.
+    let server = tokio::spawn({
+        let listen = config.listen;
+        let publisher = publisher.clone();
+        let shutdown = shutdown.clone();
+        async move {
+            // A server that fails to bind, dies, or panics must take the
+            // process down with it, not leave an exporter nobody can scrape.
+            let _stop_everything = trigger.on_drop();
+            server::serve(listen, publisher, scheduler, async move {
+                shutdown.requested().await;
+            })
+            .await
+        }
+    });
+
+    let mut collection = Collection {
+        client: &client,
+        nixos_client: &nixos_client,
+        config: &config,
+        publisher: &publisher,
+        cache: WorkflowCache::default(),
     };
+    lifecycle::poll_until_shutdown(config.interval, &shutdown, &mut collection).await;
 
-    let scheduler = start_scheduler(&config, &publisher)?;
-
-    // The poll loop and the HTTP server are peers: the server owns the
-    // shutdown signal, and the loop exits when the server does. This keeps
-    // metrics being served while a slow collection cycle is in flight.
-    let mut server = tokio::spawn(server::serve(
-        config.listen,
-        publisher.clone(),
-        scheduler,
-        shutdown,
-    ));
-
-    let mut cache = WorkflowCache::default();
-    let mut ticker = tokio::time::interval(config.interval);
-    // A cycle that overruns the interval must not queue up a backlog of
-    // immediately-firing ticks.
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => {
-                match collector::collect(&client, &nixos_client, &config, &publisher, &mut cache).await {
-                    Ok(CycleOutcome::Complete) => info!("collection cycle complete"),
-                    Ok(CycleOutcome::BypassedLowBudget) => {
-                        warn!("collection cycle bypassed to protect the API budget");
-                    }
-                    Err(error) => {
-                        error!(%error, "collection cycle failed");
-                        collector::record_failure(&publisher);
-                    }
-                }
-            }
-            result = &mut server => {
-                match result {
-                    Ok(Ok(())) => info!("server stopped"),
-                    Ok(Err(error)) => error!(%error, "server failed"),
-                    Err(error) => error!(%error, "server task panicked"),
-                }
-                break;
+    let scheduler_stopped = async {
+        if let Some(task) = scheduler_task {
+            match lifecycle::drain(task, STOP_DEADLINE).await {
+                Drained::Finished(()) => {}
+                Drained::Failed(error) => error!(%error, "scheduler task failed"),
+                Drained::TimedOut => warn!(
+                    deadline = ?STOP_DEADLINE,
+                    "scheduler tick still running at the deadline; abandoned it"
+                ),
             }
         }
-    }
+    };
+    let server_stopped = async {
+        match lifecycle::drain(server, STOP_DEADLINE).await {
+            Drained::Finished(Ok(())) => info!("server stopped"),
+            Drained::Finished(Err(error)) => error!(%error, "server failed"),
+            Drained::Failed(error) => error!(%error, "server task failed"),
+            Drained::TimedOut => warn!(
+                deadline = ?STOP_DEADLINE,
+                "requests still in flight at the deadline; closed them"
+            ),
+        }
+    };
+    tokio::join!(scheduler_stopped, server_stopped);
 
     if let Err(error) = client.persist_cache() {
         warn!(%error, "failed to persist etag cache on shutdown");
     }
 
     Ok(())
+}
+
+/// How long shutdown waits, concurrently, for in-flight HTTP requests and
+/// for a scheduler tick in progress. Abandoning a tick is safe -- the engine
+/// writes its intent before every request -- so this only spares a restart
+/// from redoing a little work.
+const STOP_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Completes on SIGINT or, on Unix, SIGTERM.
+async fn termination_signal() {
+    let ctrl_c = async {
+        signal::ctrl_c().await.ok();
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = signal::unix::signal(signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+}
+
+/// One collection cycle, as the poll loop runs it.
+struct Collection<'a> {
+    client: &'a Client,
+    nixos_client: &'a NixosClient,
+    config: &'a Config,
+    publisher: &'a Publisher,
+    cache: WorkflowCache,
+}
+
+impl Cycle for Collection<'_> {
+    async fn run(&mut self) {
+        match collector::collect(
+            self.client,
+            self.nixos_client,
+            self.config,
+            self.publisher,
+            &mut self.cache,
+        )
+        .await
+        {
+            Ok(CycleOutcome::Complete) => info!("collection cycle complete"),
+            Ok(CycleOutcome::BypassedLowBudget) => {
+                warn!("collection cycle bypassed to protect the API budget");
+            }
+            Err(error) => {
+                error!(%error, "collection cycle failed");
+                collector::record_failure(self.publisher);
+            }
+        }
+    }
 }
 
 /// Starts the dispatch scheduler on its own task, if it is enabled.
@@ -158,7 +218,8 @@ async fn main() -> anyhow::Result<()> {
 fn start_scheduler(
     config: &Config,
     publisher: &Publisher,
-) -> anyhow::Result<Option<SchedulerHandle>> {
+    shutdown: &Shutdown,
+) -> anyhow::Result<Option<(SchedulerHandle, JoinHandle<()>)>> {
     if !config.scheduler.is_enabled() {
         return Ok(None);
     }
@@ -178,5 +239,6 @@ fn start_scheduler(
         engine,
         publisher.clone(),
         config.scheduler.tick,
+        shutdown.clone(),
     )))
 }
