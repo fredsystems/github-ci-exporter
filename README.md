@@ -302,12 +302,12 @@ are `1` for the current value of that label.
 | `github_scheduler_github_schedule_present`        | task         | `1` while the file still has its own `schedule:`            |
 | `github_scheduler_next_due_timestamp_seconds`     | task         | next occurrence                                             |
 | `github_scheduler_current_due_timestamp_seconds`  | task         | due time of the occurrence in progress                      |
-| `github_scheduler_phase`                          | task + value | `waiting`, `backoff`, `locating`, `tracking`, `observing`   |
+| `github_scheduler_phase`                          | task + value | `waiting`, `backoff`, `locating`, `tracking`, `cancelling`, `confirming_rerun`, `observing` |
 | `github_scheduler_current_attempts`               | task         | attempts so far for the occurrence in progress              |
 | `github_scheduler_waiting_on_dependency`          | task         | `1` while held back by `after`                              |
 | `github_scheduler_last_start_timestamp_seconds`   | task         | last dispatch (or would-be dispatch, in dry run)            |
 | `github_scheduler_last_finish_timestamp_seconds`  | task         | when the last occurrence ended                              |
-| `github_scheduler_last_outcome`                   | task + value | `success`, `failure`, `cancelled`, `gave_up`, `rejected`, `missed`, `observed_github_run`, `observed_nothing` |
+| `github_scheduler_last_outcome`                   | task + value | `success`, `failure`, `cancelled`, `gave_up`, `rejected`, `missed`, `observed_github_run`, `observed_nothing`, `run_missing` |
 | `github_scheduler_last_lateness_seconds`          | task         | start minus due time                                        |
 | `github_scheduler_last_attempts`                  | task         | attempts the last occurrence used                           |
 | `github_scheduler_github_lag_seconds`             | task         | dry run: how late GitHub's own run was created              |
@@ -637,28 +637,37 @@ inputs = {}
 What it does beyond firing on time:
 
 - **Catch-up.** An occurrence missed while the exporter was down is fired when
-  it comes back, if it is younger than `catch_up` (6h) and the job's own
-  interval. Older ones are recorded as `missed`. A task seen for the first time
-  is baselined to its latest occurrence, so deploying never fires everything at
-  once.
+  it comes back, if it is still the task's latest occurrence and younger than
+  `catch_up` (6h). Older ones are recorded as `missed`. A task seen for the
+  first time is baselined to its latest occurrence, so deploying never fires
+  everything at once.
 - **Ordering.** A job with `after` waits until every upstream task has finished
   its run *and* has no open pull request on `settle_pr_prefix` (`update-`)
   updated since it started -- so a downstream flake update sees the upstream's
-  merged lock. It gives up waiting after `max_wait` (6h) and starts anyway.
+  merged lock. A pull request closed without merging releases it too: that lock
+  is not going to move. It gives up waiting after `max_wait` (6h) and starts
+  anyway.
 - **Spreading.** At most `max_in_flight_per_owner` dispatched runs are
   unfinished per owner. GitHub's limit is on concurrent jobs, so the throttle
   is on concurrency, not on a time window.
 - **No duplicates.** Before a first dispatch, a run already queued or in
-  progress -- GitHub's own schedule, or a human's -- is adopted instead.
-  Dispatches go out with `return_run_details`, so the run is known exactly;
-  a dispatch that fails ambiguously (a `5xx` may still have created the run)
-  is resolved by looking for the run before dispatching again.
+  progress on the job's ref, from a schedule or a dispatch, is adopted instead
+  -- unless two jobs share the workflow in that repository, since their runs
+  cannot be told apart. Every write is preceded by a persisted record of its
+  intent, so a crash mid-request is reconciled on restart rather than
+  repeated. Dispatches go out with `return_run_details`; one that fails
+  ambiguously (a `5xx` may still have created the run) is resolved by looking
+  for a run that did not exist before it, and only a listing that succeeded
+  and found nothing justifies dispatching again.
 - **Retries for GitHub's failures only.** `startup_failure`, a run still queued
   after `queued_timeout` (45m), or a job that failed without any of its own
   steps failing (no runner, `Set up job`, a lost runner) is retried, up to
   `max_attempts` (3) with a growing backoff. A failed job is re-run in place
   with `rerun-failed-jobs`, keeping the matrix entries that passed. A run whose
-  own code failed is reported and not retried.
+  own code failed is reported and not retried. A run stuck in the queue keeps
+  its slot after it is asked to cancel until GitHub confirms it stopped, and is
+  followed instead if it started meanwhile; a run held for deployment approval
+  is never treated as stuck.
 - **Staleness still works.** Once a workflow's `schedule:` block is removed,
   the collector takes the scheduler's cron in its place, so
   `github_workflow_expected_interval_seconds` and the staleness alert keep
@@ -677,6 +686,9 @@ run and skips dependency and capacity checks:
 ```bash
 curl -X POST localhost:9418/scheduler/fire/<job>/<owner>/<repo>
 ```
+
+The fire endpoint carries no credential of its own, so it is only served when
+`listen` is a loopback address; on any other it answers `403`.
 
 The scheduler uses its own token per owner (`token_files`), because the
 exporter's token is meant to be read-only. A fine-grained PAT scoped to that
@@ -760,9 +772,9 @@ The flake exports a NixOS module:
 ```
 
 The service runs as a `DynamicUser` with each token supplied through
-`LoadCredential`, and binds to loopback by default. Keep it there with the
-scheduler on: anything that can reach the fire endpoint can make the exporter
-dispatch workflows.
+`LoadCredential`, and binds to loopback by default. The dispatch tokens are
+only loaded while `scheduler.mode` is not `off`, so turning the scheduler off
+and removing their secrets cannot stop the collector from starting.
 
 ## Development
 
