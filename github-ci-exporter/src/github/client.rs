@@ -921,7 +921,10 @@ impl Client {
         if status == StatusCode::UNAUTHORIZED {
             return Err(ClientError::Unauthorized { status });
         }
-        let body = response.text().await.unwrap_or_default();
+        // A body that cannot be read is a transport failure, not an empty
+        // body: a rate-limit 403 read as empty would look like a refusal, and
+        // a refused dispatch is not retried.
+        let body = response.text().await?;
         Ok(PostResponse { status, body })
     }
 
