@@ -39,6 +39,11 @@ let
 
   sched = cfg.scheduler;
 
+  # Dispatch tokens only matter when the scheduler can dispatch. Left in the
+  # unit while it is off, a removed secret would make LoadCredential fail and
+  # take the read-only collector down with it.
+  dispatchTokens = lib.optionalAttrs (sched.mode != "off") sched.tokenFiles;
+
   jobSettings =
     job:
     {
@@ -58,7 +63,7 @@ let
 
   schedulerSettings = {
     inherit (sched) mode tick;
-    token_files = lib.mapAttrs (owner: _: credentialPath (dispatchCredential owner)) sched.tokenFiles;
+    token_files = lib.mapAttrs (owner: _: credentialPath (dispatchCredential owner)) dispatchTokens;
     max_in_flight_per_owner = sched.maxInFlightPerOwner;
     max_attempts = sched.maxAttempts;
     retry_backoff = sched.retryBackoff;
@@ -457,7 +462,7 @@ in
         LoadCredential = [
           "token:${cfg.tokenFile}"
         ]
-        ++ lib.mapAttrsToList (owner: path: "${dispatchCredential owner}:${path}") sched.tokenFiles;
+        ++ lib.mapAttrsToList (owner: path: "${dispatchCredential owner}:${path}") dispatchTokens;
 
         # Hardening. The exporter makes outbound HTTPS calls and writes only
         # its own state directory.
