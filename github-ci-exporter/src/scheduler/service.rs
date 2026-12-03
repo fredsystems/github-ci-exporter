@@ -58,13 +58,18 @@ impl SchedulerHandle {
     /// [`FireRejection`] if the engine refused it, did not answer, or is gone.
     pub async fn fire(&self, key: TaskKey) -> Result<(), FireRejection> {
         let (reply, answer) = oneshot::channel();
-        self.fires
-            .send((key, reply))
-            .await
-            .map_err(|_| FireRejection::Stopped)?;
-        match tokio::time::timeout(FIRE_REPLY_TIMEOUT, answer).await {
+        // One deadline over both halves: a full channel during a slow tick
+        // must time out like a slow reply, not hold the request open.
+        let exchange = async {
+            self.fires
+                .send((key, reply))
+                .await
+                .map_err(|_| FireRejection::Stopped)?;
+            answer.await.map_err(|_| FireRejection::Stopped)
+        };
+        match tokio::time::timeout(FIRE_REPLY_TIMEOUT, exchange).await {
             Ok(Ok(result)) => result.map_err(FireRejection::from),
-            Ok(Err(_)) => Err(FireRejection::Stopped),
+            Ok(Err(rejection)) => Err(rejection),
             Err(_) => Err(FireRejection::Timeout),
         }
     }
@@ -106,9 +111,16 @@ async fn run<A: SchedulerApi>(
                     // Every handle is gone, so the server has stopped.
                     return;
                 };
-                let result = engine.request_fire(&key);
-                if reply.send(result).is_err() {
-                    warn!("fire requester went away before the reply");
+                // The requester already got a timeout. Queuing it now would
+                // dispatch for real behind an answer of "unavailable".
+                if reply.is_closed() {
+                    warn!(job = key.job, repo = key.repo, "dropping a fire request that timed out before it was read");
+                } else {
+                    let result = engine.request_fire(&key);
+                    if reply.send(result).is_err() && result.is_ok() {
+                        warn!(job = key.job, repo = key.repo, "fire requester went away before the reply; withdrawing it");
+                        engine.withdraw_fire(&key);
+                    }
                 }
                 // Accepted or not, tick now: an accepted fire should
                 // dispatch immediately rather than at the next minute.

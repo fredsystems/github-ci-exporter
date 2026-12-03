@@ -18,7 +18,11 @@ use tracing::warn;
 /// Bump when the persisted shape changes. A mismatch starts the scheduler with
 /// no memory, which baselines every task to its latest occurrence -- nothing
 /// fires spuriously, at the cost of not catching up one missed occurrence.
-const STATE_FORMAT_VERSION: u32 = 1;
+///
+/// * 1 -- initial format.
+/// * 2 -- retry intent, observation-only tracking, cancellation and re-run
+///   confirmation phases, and pre-dispatch run exclusions are persisted.
+const STATE_FORMAT_VERSION: u32 = 2;
 
 /// Identifies one task: a job applied to one repository.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -49,8 +53,10 @@ impl TaskKey {
         format!("{}|{}", self.job, self.repo)
     }
 
+    /// Splits at the *last* `|`: a job name may contain one, a GitHub
+    /// repository name cannot.
     fn decode(raw: &str) -> Option<Self> {
-        let (job, repo) = raw.split_once('|')?;
+        let (job, repo) = raw.rsplit_once('|')?;
         Some(Self::new(job, repo))
     }
 }
@@ -76,6 +82,9 @@ pub enum Outcome {
     ObservedGithubRun,
     /// Dry run: GitHub never produced a scheduled run for this occurrence.
     ObservedNothing,
+    /// The run being followed was deleted. Not redispatched: whoever deleted
+    /// it presumably meant to.
+    RunMissing,
 }
 
 impl Outcome {
@@ -90,10 +99,11 @@ impl Outcome {
             Self::Missed => "missed",
             Self::ObservedGithubRun => "observed_github_run",
             Self::ObservedNothing => "observed_nothing",
+            Self::RunMissing => "run_missing",
         }
     }
 
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Success,
         Self::Failure,
         Self::Cancelled,
@@ -102,7 +112,20 @@ impl Outcome {
         Self::Missed,
         Self::ObservedGithubRun,
         Self::ObservedNothing,
+        Self::RunMissing,
     ];
+}
+
+/// How a failed attempt is to be retried. Persisted with the occurrence, so a
+/// restart during backoff retries the same way it would have without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Retry {
+    /// Dispatch a fresh run.
+    Redispatch,
+    /// Re-run only the failed jobs of this run, keeping the matrix entries
+    /// that passed. `next_attempt` is the `run_attempt` that proves it took.
+    Rerun { run_id: u64, next_attempt: u32 },
 }
 
 /// Where an occurrence in progress is.
@@ -114,18 +137,48 @@ pub enum Phase {
     /// A previous attempt failed on GitHub's side; the next one starts at
     /// `until`.
     Backoff { until: Timestamp },
-    /// A dispatch was sent but GitHub did not say which run it created --
-    /// either a `204`, or an ambiguous failure that may or may not have
-    /// created one. Recent runs are searched for one created after `since`.
-    Locating { since: Timestamp },
+    /// A dispatch is about to go out, or went out without GitHub saying which
+    /// run it created -- a `204`, or an ambiguous failure that may or may not
+    /// have created one. Entered and persisted *before* the request, so a
+    /// crash between the request and the save is reconciled rather than
+    /// dispatched again.
+    ///
+    /// Recent runs are searched for one created after `since` that is not in
+    /// `exclude`, the runs that already existed before the dispatch. Only a
+    /// listing that succeeded and found nothing, past the locate window, ever
+    /// justifies dispatching again.
+    Locating {
+        since: Timestamp,
+        #[serde(default)]
+        exclude: Vec<u64>,
+    },
     /// Following a run to completion. `attempt` is the `run_attempt` the run
     /// must reach before its conclusion counts, so a re-run is not judged by
     /// the conclusion of the attempt it replaced. `since` is when tracking of
     /// this attempt began, which is what the queued timeout measures from --
     /// a re-run keeps its run's original `created_at`.
+    ///
+    /// `observed` marks a run the scheduler did not start and must never act
+    /// on: GitHub's own scheduled run, watched in a dry run. Persisted, so a
+    /// restart into live mode does not start cancelling it.
     Tracking {
         run_id: u64,
         attempt: u32,
+        since: Timestamp,
+        #[serde(default)]
+        observed: bool,
+    },
+    /// A run stuck in the queue was asked to cancel. Its slot is held until
+    /// GitHub confirms it is no longer running: a `202` only means the request
+    /// was accepted, and a run that started in the meantime is followed
+    /// rather than replaced.
+    Cancelling { run_id: u64 },
+    /// A re-run of failed jobs was requested without a clear answer. The run
+    /// is polled for `next_attempt`; nothing else is written until that
+    /// settles, so an accepted re-run is never duplicated by a fresh dispatch.
+    ConfirmingRerun {
+        run_id: u64,
+        next_attempt: u32,
         since: Timestamp,
     },
     /// Dry run: waiting for the run GitHub's own `schedule:` should produce,
@@ -150,6 +203,9 @@ pub struct Current {
     pub run_id: Option<u64>,
     /// Set if a dependency was given up on after `max_wait`.
     pub dependency_timed_out: bool,
+    /// How the next attempt retries, set when entering backoff.
+    #[serde(default)]
+    pub retry: Option<Retry>,
 }
 
 impl Current {
@@ -163,13 +219,25 @@ impl Current {
             started_at: None,
             run_id: None,
             dependency_timed_out: false,
+            retry: None,
         }
     }
 
-    /// Whether this occurrence holds a slot against the per-owner cap.
+    /// Whether this occurrence holds a slot against the per-owner cap: any
+    /// run the scheduler started, or may have started, that has not been
+    /// confirmed finished. A run merely observed holds none.
     #[must_use]
     pub const fn in_flight(&self) -> bool {
-        matches!(self.phase, Phase::Locating { .. } | Phase::Tracking { .. })
+        matches!(
+            self.phase,
+            Phase::Locating { .. }
+                | Phase::Tracking {
+                    observed: false,
+                    ..
+                }
+                | Phase::Cancelling { .. }
+                | Phase::ConfirmingRerun { .. }
+        )
     }
 }
 
@@ -294,6 +362,7 @@ mod tests {
             run_id: 42,
             attempt: 1,
             since: due,
+            observed: false,
         };
         store.tasks.insert(
             TaskKey::new("weekly", "SDR-Enthusiasts/Docker-Tar1090"),
@@ -310,6 +379,56 @@ mod tests {
         let key = reloaded.tasks.keys().next().expect("one task");
         assert_eq!(key.repo, "sdr-enthusiasts/docker-tar1090");
         assert_eq!(key.owner(), "sdr-enthusiasts");
+    }
+
+    #[test]
+    fn a_job_name_containing_the_delimiter_round_trips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("scheduler.json");
+        let mut store = Store::load(&path);
+        let key = TaskKey::new("weekly|auto", "fredsystems/nixos");
+        store.tasks.insert(key.clone(), TaskState::default());
+        store.save().expect("save");
+        let reloaded = Store::load(&path);
+        assert_eq!(reloaded.tasks.keys().collect::<Vec<_>>(), [&key]);
+    }
+
+    #[test]
+    fn a_retry_plan_and_an_observation_flag_survive_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("scheduler.json");
+        let due: Timestamp = "2026-12-06T05:00:00Z".parse().expect("ts");
+        let mut store = Store::load(&path);
+        let mut backing_off = Current::new(due, false);
+        backing_off.phase = Phase::Backoff { until: due };
+        backing_off.retry = Some(Retry::Rerun {
+            run_id: 7,
+            next_attempt: 2,
+        });
+        let mut observing = Current::new(due, false);
+        observing.phase = Phase::Tracking {
+            run_id: 8,
+            attempt: 1,
+            since: due,
+            observed: true,
+        };
+        for (job, current) in [("a", backing_off), ("b", observing)] {
+            store.tasks.insert(
+                TaskKey::new(job, "fredsystems/nixos"),
+                TaskState {
+                    current: Some(current),
+                    ..TaskState::default()
+                },
+            );
+        }
+        store.save().expect("save");
+        assert_eq!(Store::load(&path).tasks, store.tasks);
+        let observed = store
+            .tasks
+            .get(&TaskKey::new("b", "fredsystems/nixos"))
+            .and_then(|s| s.current.as_ref())
+            .expect("current");
+        assert!(!observed.in_flight(), "an observed run holds no slot");
     }
 
     #[test]

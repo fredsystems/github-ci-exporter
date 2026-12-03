@@ -20,16 +20,45 @@ use crate::{
 struct AppState {
     publisher: Publisher,
     scheduler: Option<SchedulerHandle>,
+    /// Whether the fire endpoint may dispatch -- see [`FireAccess`].
+    fire: FireAccess,
+}
+
+/// Whether `POST /scheduler/fire/...` is served.
+///
+/// The endpoint makes the exporter dispatch workflows with its write tokens
+/// and carries no credential of its own, so it is only served on a loopback
+/// listener, where reaching it already means being on the host. On any other
+/// address it answers `403`, whatever the scheduler mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FireAccess {
+    Allowed,
+    Refused,
+}
+
+impl FireAccess {
+    #[must_use]
+    pub const fn for_listener(listen: std::net::SocketAddr) -> Self {
+        if listen.ip().is_loopback() {
+            Self::Allowed
+        } else {
+            Self::Refused
+        }
+    }
 }
 
 /// Builds the exporter's HTTP router without the scheduler endpoints.
 pub fn router(publisher: Publisher) -> Router {
-    router_with_scheduler(publisher, None)
+    router_with_scheduler(publisher, None, FireAccess::Refused)
 }
 
 /// Builds the exporter's HTTP router. The scheduler endpoints answer `503`
 /// when `scheduler` is `None`.
-pub fn router_with_scheduler(publisher: Publisher, scheduler: Option<SchedulerHandle>) -> Router {
+pub fn router_with_scheduler(
+    publisher: Publisher,
+    scheduler: Option<SchedulerHandle>,
+    fire: FireAccess,
+) -> Router {
     Router::new()
         .route("/metrics", get(metrics_handler))
         .route("/repos.json", get(repos_handler))
@@ -40,6 +69,7 @@ pub fn router_with_scheduler(publisher: Publisher, scheduler: Option<SchedulerHa
         .with_state(AppState {
             publisher,
             scheduler,
+            fire,
         })
 }
 
@@ -137,9 +167,7 @@ async fn scheduler_handler(State(state): State<AppState>) -> impl IntoResponse {
 
 /// Fires one task now, dispatching for real even in dry run.
 ///
-/// The server binds loopback by default, and this endpoint is why that
-/// default matters: anything that can reach it can make the exporter
-/// dispatch workflows.
+/// Refused on a non-loopback listener -- see [`FireAccess`].
 async fn fire_handler(
     State(state): State<AppState>,
     Path((job, owner, repo)): Path<(String, String, String)>,
@@ -147,6 +175,12 @@ async fn fire_handler(
     let Some(scheduler) = state.scheduler else {
         return json_message(StatusCode::SERVICE_UNAVAILABLE, "scheduler is off");
     };
+    if state.fire == FireAccess::Refused {
+        return json_message(
+            StatusCode::FORBIDDEN,
+            "the fire endpoint is only served on a loopback listener",
+        );
+    }
     let key = TaskKey::new(&job, &format!("{owner}/{repo}"));
     match scheduler.fire(key).await {
         Ok(()) => {
@@ -194,9 +228,12 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
     info!(%listen, "serving metrics");
-    axum::serve(listener, router_with_scheduler(publisher, scheduler))
-        .with_graceful_shutdown(shutdown)
-        .await?;
+    axum::serve(
+        listener,
+        router_with_scheduler(publisher, scheduler, FireAccess::for_listener(listen)),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await?;
     Ok(())
 }
 
@@ -438,12 +475,16 @@ mod tests {
         async fn open_pulls(
             &self,
             _: &str,
-        ) -> Result<Vec<crate::scheduler::api::PullInfo>, crate::scheduler::api::ApiError> {
-            Ok(Vec::new())
+        ) -> Result<crate::scheduler::api::OpenPulls, crate::scheduler::api::ApiError> {
+            Ok(crate::scheduler::api::OpenPulls::default())
         }
     }
 
     async fn scheduler_app() -> Router {
+        scheduler_app_with(FireAccess::Allowed).await
+    }
+
+    async fn scheduler_app_with(fire: FireAccess) -> Router {
         let (metrics, registry) = Metrics::new();
         let publisher = Publisher::new(metrics, registry);
         let config = crate::scheduler::SchedulerConfig {
@@ -484,7 +525,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(handle.snapshot().is_some(), "first tick never completed");
-        router_with_scheduler(publisher, Some(handle))
+        router_with_scheduler(publisher, Some(handle), fire)
     }
 
     async fn send(app: Router, method: &str, uri: &str) -> (StatusCode, serde_json::Value) {
@@ -543,6 +584,29 @@ mod tests {
                 .is_some_and(|m| m.contains("pending")),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn firing_is_refused_on_a_non_loopback_listener() {
+        let app = scheduler_app_with(FireAccess::Refused).await;
+        let (status, _) = send(app, "POST", "/scheduler/fire/weekly/fredsystems/nixos").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn only_a_loopback_listener_may_fire() {
+        for (listen, expected) in [
+            ("127.0.0.1:9418", FireAccess::Allowed),
+            ("[::1]:9418", FireAccess::Allowed),
+            ("0.0.0.0:9418", FireAccess::Refused),
+            ("192.168.31.20:9418", FireAccess::Refused),
+        ] {
+            assert_eq!(
+                FireAccess::for_listener(listen.parse().expect("address")),
+                expected,
+                "{listen}"
+            );
+        }
     }
 
     #[tokio::test]

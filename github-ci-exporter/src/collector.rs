@@ -768,7 +768,7 @@ async fn resolve_definitions(
             Ok(mut definition) => {
                 merge_scheduled(
                     &mut definition,
-                    &scheduler.crons_for(&full_name, &workflow.path),
+                    &scheduler.crons_for(&full_name, &workflow.path, &repo.default_branch),
                 );
                 if let Some(interval) = expected_interval_seconds(&definition.crons) {
                     intervals.insert(workflow.path.clone(), interval);

@@ -23,7 +23,8 @@ const DEFAULT_MAX_WAIT: Duration = Duration::from_secs(6 * 3600);
 
 /// The longest a missed occurrence stays worth firing after its due time.
 ///
-/// Capped per job at its own interval -- see [`SchedulerConfig::catch_up_for`].
+/// Only a task's *latest* occurrence is ever considered, so this never fires
+/// one that a newer occurrence has already superseded.
 const DEFAULT_CATCH_UP: Duration = Duration::from_secs(6 * 3600);
 
 /// How long a dispatched run may sit `queued` before it is treated as lost.
@@ -251,6 +252,8 @@ pub enum SchedulerConfigError {
         "scheduler job `{job}` targets owner `{owner}`, which has no entry in scheduler.token_files"
     )]
     MissingToken { job: String, owner: String },
+    #[error("scheduler.token_files names owner `{0}` more than once, ignoring case")]
+    DuplicateTokenOwner(String),
     #[error("scheduler.max_in_flight_per_owner must be at least 1")]
     NoCapacity,
     #[error("scheduler.max_attempts must be at least 1")]
@@ -284,6 +287,16 @@ impl SchedulerConfig {
             return Err(SchedulerConfigError::TickTooShort(self.tick));
         }
 
+        // GitHub owners are case-insensitive, and so are the client lookups;
+        // two entries differing only in case would leave which token wins to
+        // hash order.
+        let mut token_owners = HashSet::new();
+        for owner in self.token_files.keys() {
+            if !token_owners.insert(owner.to_ascii_lowercase()) {
+                return Err(SchedulerConfigError::DuplicateTokenOwner(owner.clone()));
+            }
+        }
+
         let mut names = HashSet::new();
         for job in &self.jobs {
             if job.name.trim().is_empty() {
@@ -295,7 +308,7 @@ impl SchedulerConfig {
             job.validate()?;
             if self.is_enabled() {
                 for pattern in job.patterns() {
-                    if !self.token_files.contains_key(pattern.owner()) {
+                    if !token_owners.contains(&pattern.owner().to_ascii_lowercase()) {
                         return Err(SchedulerConfigError::MissingToken {
                             job: job.name.clone(),
                             owner: pattern.owner().to_owned(),
@@ -369,14 +382,28 @@ impl SchedulerConfig {
     /// Purely static: an `owner/*` job is assumed to cover every repository of
     /// that owner, and the workflow path does the narrowing. Empty when the
     /// scheduler is off.
+    ///
+    /// A job pinned to a `ref` other than `default_branch` is left out: the
+    /// collector reports default-branch runs only, so its cadence would be
+    /// measured against runs the job never produces.
     #[must_use]
-    pub fn crons_for(&self, full_name: &str, workflow_path: &str) -> Vec<&str> {
+    pub fn crons_for(
+        &self,
+        full_name: &str,
+        workflow_path: &str,
+        default_branch: &str,
+    ) -> Vec<&str> {
         if !self.is_enabled() {
             return Vec::new();
         }
         self.jobs
             .iter()
             .filter(|job| job.workflow_path() == workflow_path)
+            .filter(|job| {
+                job.git_ref
+                    .as_deref()
+                    .is_none_or(|git_ref| git_ref == default_branch)
+            })
             .filter(|job| self.job_covers(job, full_name))
             .map(|job| job.cron.as_str())
             .collect()
@@ -413,32 +440,6 @@ impl SchedulerConfig {
                     matches!(pattern, RepoPattern::Exact(exact) if exact.eq_ignore_ascii_case(full_name))
                 })
         })
-    }
-
-    /// How long after its due time a missed occurrence is still fired.
-    ///
-    /// Never longer than the job's own interval: past that, the next
-    /// occurrence is about to come due anyway, and firing the stale one too
-    /// would run the job twice in quick succession for no benefit.
-    #[must_use]
-    pub fn catch_up_for(&self, schedule: &Schedule) -> Duration {
-        schedule
-            .interval()
-            .map_or(self.catch_up, |interval| interval.min(self.catch_up))
-    }
-
-    /// The owners any job targets.
-    #[must_use]
-    pub fn owners(&self) -> Vec<String> {
-        let mut owners: Vec<String> = self
-            .jobs
-            .iter()
-            .flat_map(JobConfig::patterns)
-            .map(|pattern| pattern.owner().to_owned())
-            .collect();
-        owners.sort();
-        owners.dedup();
-        owners
     }
 }
 
@@ -692,21 +693,25 @@ mod tests {
         ]);
         let path = ".github/workflows/update-flakes.yaml";
         assert_eq!(
-            config.crons_for("sdr-enthusiasts/docker-tar1090", path),
+            config.crons_for("sdr-enthusiasts/docker-tar1090", path, "main"),
             ["0 5 * * 0"]
         );
         // Named explicitly by another job for the same workflow, so the
         // fleet-wide entry steps aside.
         assert_eq!(
-            config.crons_for("sdr-enthusiasts/common-github-workflows", path),
+            config.crons_for("sdr-enthusiasts/common-github-workflows", path, "main"),
             ["0 14 L * *"]
         );
         assert_eq!(
-            config.crons_for("sdr-enthusiasts/docker-tar1090", ".github/workflows/ci.yml"),
+            config.crons_for(
+                "sdr-enthusiasts/docker-tar1090",
+                ".github/workflows/ci.yml",
+                "main"
+            ),
             Vec::<&str>::new()
         );
         assert_eq!(
-            config.crons_for("fredsystems/nixos", path),
+            config.crons_for("fredsystems/nixos", path, "main"),
             Vec::<&str>::new()
         );
     }
@@ -718,10 +723,13 @@ mod tests {
         let config = enabled(vec![weekly]);
         let path = ".github/workflows/update-flakes.yaml";
         assert_eq!(
-            config.crons_for("SDR-Enthusiasts/Docker-ACARSHub", path),
+            config.crons_for("SDR-Enthusiasts/Docker-ACARSHub", path, "main"),
             Vec::<&str>::new()
         );
-        assert_eq!(config.crons_for("SDR-Enthusiasts/x", path), ["0 5 * * 0"]);
+        assert_eq!(
+            config.crons_for("SDR-Enthusiasts/x", path, "main"),
+            ["0 5 * * 0"]
+        );
     }
 
     #[test]
@@ -731,7 +739,11 @@ mod tests {
             ..enabled(vec![job("a", &["fredsystems/nixos"], "0 5 * * 0")])
         };
         assert_eq!(
-            config.crons_for("fredsystems/nixos", ".github/workflows/update-flakes.yaml"),
+            config.crons_for(
+                "fredsystems/nixos",
+                ".github/workflows/update-flakes.yaml",
+                "main"
+            ),
             Vec::<&str>::new()
         );
     }
@@ -745,18 +757,48 @@ mod tests {
             job("manual", &["fredsystems/nixos"], "0 6 1 * *"),
         ]);
         assert_eq!(
-            config.crons_for("fredsystems/nixos", ".github/workflows/update-flakes.yaml"),
+            config.crons_for(
+                "fredsystems/nixos",
+                ".github/workflows/update-flakes.yaml",
+                "main"
+            ),
             ["0 5 * * 0", "0 6 1 * *"]
         );
     }
 
     #[test]
-    fn catch_up_is_capped_at_the_jobs_own_interval() {
-        let config = SchedulerConfig::default();
-        let hourly = Schedule::parse("17 * * * *").expect("valid");
-        assert_eq!(config.catch_up_for(&hourly), Duration::from_secs(3600));
-        let weekly = Schedule::parse("0 5 * * 0").expect("valid");
-        assert_eq!(config.catch_up_for(&weekly), DEFAULT_CATCH_UP);
+    fn token_owners_match_repositories_ignoring_case() {
+        let config = enabled(vec![job("a", &["FredSystems/nixos"], "0 5 * * 0")]);
+        assert_eq!(config.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_token_owner_listed_twice_in_different_case_is_rejected() {
+        let mut config = enabled(vec![job("a", &["fredsystems/nixos"], "0 5 * * 0")]);
+        config
+            .token_files
+            .insert("FredSystems".to_owned(), PathBuf::from("/t/other"));
+        assert!(matches!(
+            config.validate(),
+            Err(SchedulerConfigError::DuplicateTokenOwner(_))
+        ));
+    }
+
+    #[test]
+    fn a_job_pinned_to_another_ref_contributes_no_default_branch_cadence() {
+        let mut release = job("release", &["fredsystems/nixos"], "0 5 * * 0");
+        release.git_ref = Some("release".to_owned());
+        let mut pinned_main = job("main", &["fredsystems/nixos"], "0 6 1 * *");
+        pinned_main.git_ref = Some("main".to_owned());
+        let config = enabled(vec![release, pinned_main]);
+        assert_eq!(
+            config.crons_for(
+                "fredsystems/nixos",
+                ".github/workflows/update-flakes.yaml",
+                "main"
+            ),
+            ["0 6 1 * *"]
+        );
     }
 
     #[test]

@@ -15,17 +15,26 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use super::api::{
-    ApiError, DispatchOutcome, PullInfo, RepoInfo, RunInfo, RunStatus, SchedulerApi, WorkflowInfo,
+    ApiError, DispatchOutcome, OpenPulls, PullInfo, RepoInfo, RunInfo, RunStatus, SchedulerApi,
+    WorkflowInfo,
 };
 use crate::{
     github::{Client, ClientError, rest},
     model::Repo,
 };
 
-/// Runs fetched when looking for an existing or just-dispatched run. A
-/// workflow's own listing is not diluted by its siblings, so this reaches
-/// back well past anything still in flight.
-const RECENT_RUNS: usize = 20;
+/// Runs fetched when looking for an existing or just-dispatched run: the API
+/// maximum. A workflow's own listing is not diluted by its siblings, so a
+/// run still in flight is hidden behind 100 newer runs of the same workflow
+/// only if it has been running for 100 cycles of it.
+const RECENT_RUNS: usize = 100;
+
+/// The API maximum for both the jobs and the pull request listings.
+const PAGE_SIZE: usize = 100;
+
+/// Jobs pages read before a failure is classified from what was seen. A
+/// matrix this large -- 1000 jobs -- is not one this fleet runs.
+const MAX_JOB_PAGES: usize = 10;
 
 /// The real implementation: a client per owner.
 #[derive(Debug)]
@@ -53,20 +62,27 @@ impl GitHubApi {
     }
 }
 
+/// Whether a `403` is GitHub's secondary rate limit, which is a reason to
+/// wait, rather than a permissions refusal, which is not.
+fn is_rate_limit(status: StatusCode, body: &str) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS
+        || (status == StatusCode::FORBIDDEN && body.to_ascii_lowercase().contains("rate limit"))
+}
+
 fn classify(error: &ClientError) -> ApiError {
     match error {
-        ClientError::Status { status, .. }
-            if status.is_client_error() && *status != StatusCode::TOO_MANY_REQUESTS =>
-        {
+        ClientError::Status { status, .. } if status.as_u16() == 404 => {
+            ApiError::NotFound(error.to_string())
+        }
+        ClientError::Status { status, body, .. } if is_rate_limit(*status, body) => {
+            ApiError::Transient(error.to_string())
+        }
+        ClientError::Status { status, .. } if status.is_client_error() => {
             ApiError::Rejected(error.to_string())
         }
         ClientError::Unauthorized { .. } => ApiError::Rejected(error.to_string()),
         _ => ApiError::Transient(error.to_string()),
     }
-}
-
-const fn is_not_found(error: &ClientError) -> bool {
-    matches!(error, ClientError::Status { status, .. } if status.as_u16() == 404)
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,6 +113,8 @@ struct RunEntry {
     status: String,
     conclusion: Option<String>,
     event: String,
+    #[serde(default)]
+    head_branch: Option<String>,
     created_at: Timestamp,
     #[serde(default = "first_attempt")]
     run_attempt: u32,
@@ -113,6 +131,7 @@ impl From<RunEntry> for RunInfo {
             status: RunStatus::from_api(&entry.status),
             conclusion: entry.conclusion,
             event: entry.event,
+            head_branch: entry.head_branch,
             created_at: entry.created_at,
             run_attempt: entry.run_attempt,
         }
@@ -121,7 +140,16 @@ impl From<RunEntry> for RunInfo {
 
 #[derive(Debug, Deserialize)]
 struct JobsResponse {
+    total_count: usize,
     jobs: Vec<JobEntry>,
+}
+
+/// One page of jobs, reduced to what classification needs.
+#[derive(Debug, Serialize, Deserialize)]
+struct JobsPage {
+    total_count: usize,
+    jobs: usize,
+    infrastructure: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -213,8 +241,10 @@ impl SchedulerApi for GitHubApi {
             .await
         {
             Ok((state, _)) => state,
-            Err(error) if is_not_found(&error) => return Ok(None),
-            Err(error) => return Err(classify(&error)),
+            Err(error) => match classify(&error) {
+                ApiError::NotFound(_) => return Ok(None),
+                other => return Err(other),
+            },
         };
 
         let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
@@ -233,8 +263,10 @@ impl SchedulerApi for GitHubApi {
             Ok(definition) => definition,
             // GitHub still lists a workflow for a little while after its file
             // is deleted from the default branch.
-            Err(error) if is_not_found(&error) => return Ok(None),
-            Err(error) => return Err(classify(&error)),
+            Err(error) => match classify(&error) {
+                ApiError::NotFound(_) => return Ok(None),
+                other => return Err(other),
+            },
         };
 
         Ok(Some(WorkflowInfo {
@@ -273,16 +305,37 @@ impl SchedulerApi for GitHubApi {
         Ok(run)
     }
 
+    /// Reads every page before answering `true`: one real failure on a later
+    /// page of a large matrix makes the whole run a real failure. Stops at the
+    /// first page with one. A page that fails to load fails the call rather
+    /// than classifying from partial data; a matrix past [`MAX_JOB_PAGES`] is
+    /// answered `false`, the direction that does not retry.
     async fn failure_is_infrastructure(&self, repo: &str, run_id: u64) -> Result<bool, ApiError> {
         let client = self.client(repo)?;
-        let (infrastructure, _) = client
-            .get_cached(
-                &format!("/repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100"),
-                |r: JobsResponse| jobs_failed_on_infrastructure(&r.jobs),
-            )
-            .await
-            .map_err(|e| classify(&e))?;
-        Ok(infrastructure)
+        let mut seen = 0;
+        for page in 1..=MAX_JOB_PAGES {
+            let (verdict, _) = client
+                .get_cached(
+                    &format!(
+                        "/repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page={PAGE_SIZE}&page={page}"
+                    ),
+                    |r: JobsResponse| JobsPage {
+                        total_count: r.total_count,
+                        jobs: r.jobs.len(),
+                        infrastructure: jobs_failed_on_infrastructure(&r.jobs),
+                    },
+                )
+                .await
+                .map_err(|e| classify(&e))?;
+            if !verdict.infrastructure {
+                return Ok(false);
+            }
+            seen += verdict.jobs;
+            if verdict.jobs == 0 || seen >= verdict.total_count {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn dispatch(
@@ -327,9 +380,7 @@ impl SchedulerApi for GitHubApi {
             }
             // A secondary rate limit arrives as 403 or 429. Nothing was
             // created, but treating it as ambiguous costs only a lookup.
-            StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
-                if response.body.contains("rate limit") =>
-            {
+            status if is_rate_limit(status, &response.body) => {
                 DispatchOutcome::Ambiguous(format!("{}: {}", response.status, response.body))
             }
             status if status.is_client_error() => DispatchOutcome::Rejected(format!(
@@ -356,11 +407,18 @@ impl SchedulerApi for GitHubApi {
         .await
     }
 
-    async fn open_pulls(&self, repo: &str) -> Result<Vec<PullInfo>, ApiError> {
+    /// Sorted by last update, newest first, so one page holds everything
+    /// updated more recently than its last entry. That is the only question
+    /// the dependency gate asks, so pagination is not needed: a full page is
+    /// flagged `truncated` and the caller treats an answer it cannot be sure
+    /// of as unsettled.
+    async fn open_pulls(&self, repo: &str) -> Result<OpenPulls, ApiError> {
         let client = self.client(repo)?;
         let (pulls, _) = client
             .get_cached(
-                &format!("/repos/{repo}/pulls?state=open&per_page=100"),
+                &format!(
+                    "/repos/{repo}/pulls?state=open&sort=updated&direction=desc&per_page={PAGE_SIZE}"
+                ),
                 |r: Vec<PullEntry>| {
                     r.into_iter()
                         .map(|p| PullInfo {
@@ -373,7 +431,10 @@ impl SchedulerApi for GitHubApi {
             )
             .await
             .map_err(|e| classify(&e))?;
-        Ok(pulls)
+        Ok(OpenPulls {
+            truncated: pulls.len() >= PAGE_SIZE,
+            pulls,
+        })
     }
 }
 
@@ -384,9 +445,10 @@ async fn post_expecting_success(client: &Client, path: &str) -> Result<(), ApiEr
         .map_err(|e| classify(&e))?;
     if response.status.is_success() {
         Ok(())
-    } else if response.status.is_server_error() || response.status == StatusCode::TOO_MANY_REQUESTS
-    {
+    } else if response.status.is_server_error() || is_rate_limit(response.status, &response.body) {
         Err(ApiError::Transient(response.status.to_string()))
+    } else if response.status == StatusCode::NOT_FOUND {
+        Err(ApiError::NotFound(response.status.to_string()))
     } else {
         Err(ApiError::Rejected(format!(
             "{}: {}",
@@ -618,7 +680,8 @@ mod tests {
         assert_eq!(runs[0].run_attempt, 2);
 
         let pulls = api.open_pulls("fredsystems/x").await.expect("ok");
-        assert_eq!(pulls[0].head_ref, "update-nixpkgs");
+        assert_eq!(pulls.pulls[0].head_ref, "update-nixpkgs");
+        assert!(!pulls.truncated);
     }
 
     #[tokio::test]
@@ -642,6 +705,132 @@ mod tests {
             api.cancel("fredsystems/x", 5).await,
             Err(ApiError::Transient(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_secondary_rate_limit_is_transient_and_a_missing_run_is_not_found() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/fredsystems/x"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_string("You have exceeded a secondary rate limit"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/fredsystems/x/actions/runs/9"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/repos/fredsystems/x/actions/runs/9/cancel"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("API rate limit exceeded"))
+            .mount(&server)
+            .await;
+        let api = api_for(&server);
+        assert!(matches!(
+            api.repo_info("fredsystems/x").await,
+            Err(ApiError::Transient(_))
+        ));
+        assert!(matches!(
+            api.run("fredsystems/x", 9).await,
+            Err(ApiError::NotFound(_))
+        ));
+        assert!(matches!(
+            api.cancel("fredsystems/x", 9).await,
+            Err(ApiError::Transient(_))
+        ));
+    }
+
+    fn jobs_page(total: usize, conclusions: &[(&str, &str)]) -> serde_json::Value {
+        json!({
+            "total_count": total,
+            "jobs": conclusions.iter().map(|(job, step)| json!({
+                "conclusion": job,
+                "steps": [{"name": "Build", "conclusion": step}]
+            })).collect::<Vec<_>>()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_real_failure_on_a_later_jobs_page_is_still_a_real_failure() {
+        let server = MockServer::start().await;
+        let jobs = "/repos/fredsystems/x/actions/runs/5/jobs";
+        Mock::given(method("GET"))
+            .and(path(jobs))
+            .and(query_param("page", "1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(jobs_page(2, &[("failure", "cancelled")])),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(jobs))
+            .and(query_param("page", "2"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(jobs_page(2, &[("failure", "failure")])),
+            )
+            .mount(&server)
+            .await;
+        assert_eq!(
+            api_for(&server)
+                .failure_is_infrastructure("fredsystems/x", 5)
+                .await,
+            Ok(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn every_jobs_page_must_agree_before_a_failure_is_called_infrastructure() {
+        let server = MockServer::start().await;
+        let jobs = "/repos/fredsystems/x/actions/runs/5/jobs";
+        Mock::given(method("GET"))
+            .and(path(jobs))
+            .and(query_param("page", "1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(jobs_page(2, &[("failure", "cancelled")])),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(jobs))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(410))
+            .mount(&server)
+            .await;
+        assert!(
+            api_for(&server)
+                .failure_is_infrastructure("fredsystems/x", 5)
+                .await
+                .is_err(),
+            "an unreadable page must not be read as agreement"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_pulls_asks_for_newest_first_and_flags_a_full_page() {
+        let server = MockServer::start().await;
+        let page: Vec<serde_json::Value> = (0..100)
+            .map(|n| {
+                json!({
+                    "number": n, "head": {"ref": "renovate/x"},
+                    "updated_at": "2026-12-06T05:03:00Z"
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/repos/fredsystems/x/pulls"))
+            .and(query_param("sort", "updated"))
+            .and(query_param("direction", "desc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page))
+            .mount(&server)
+            .await;
+        let pulls = api_for(&server)
+            .open_pulls("fredsystems/x")
+            .await
+            .expect("ok");
+        assert!(pulls.truncated);
     }
 
     fn base64(input: &str) -> String {

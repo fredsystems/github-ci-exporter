@@ -74,8 +74,13 @@ const fn phase_name(phase: &Phase) -> &'static str {
         Phase::Waiting => "waiting",
         Phase::Backoff { .. } => "backoff",
         Phase::Locating { .. } => "locating",
-        Phase::Tracking { .. } => "tracking",
-        Phase::Observing { .. } => "observing",
+        Phase::Tracking {
+            observed: false, ..
+        } => "tracking",
+        Phase::Cancelling { .. } => "cancelling",
+        Phase::ConfirmingRerun { .. } => "confirming_rerun",
+        // Waiting for GitHub's own run, or following it once it appeared.
+        Phase::Tracking { observed: true, .. } | Phase::Observing { .. } => "observing",
     }
 }
 
@@ -136,7 +141,7 @@ pub fn render(snapshot: &Snapshot) -> Registry {
     let phase = Family::<TaskValueLabels, Gauge>::default();
     registry.register(
         "phase",
-        "1 for the phase of the occurrence in progress: waiting, backoff, locating, tracking, or observing",
+        "1 for the phase of the occurrence in progress: waiting, backoff, locating, tracking, cancelling, confirming_rerun, or observing",
         phase.clone(),
     );
     let attempts = Family::<TaskLabels, Gauge>::default();
@@ -291,6 +296,7 @@ mod tests {
             run_id: 1,
             attempt: 2,
             since: now,
+            observed: false,
         };
         let snapshot = Snapshot {
             mode: "live",

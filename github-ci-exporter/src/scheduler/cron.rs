@@ -5,8 +5,6 @@
 //! late is too late" can never be computed from two different readings of one
 //! expression. Every instant is UTC, matching GitHub Actions.
 
-use std::time::Duration;
-
 use jiff::{Timestamp, tz::TimeZone};
 
 /// A job's cron expression, parsed once at startup.
@@ -14,7 +12,6 @@ use jiff::{Timestamp, tz::TimeZone};
 pub struct Schedule {
     expression: String,
     cron: croner::Cron,
-    interval: Option<Duration>,
 }
 
 impl Schedule {
@@ -23,13 +20,9 @@ impl Schedule {
     #[must_use]
     pub fn parse(expression: &str) -> Option<Self> {
         let cron = crate::collector::parse_github_cron(expression)?;
-        let interval = crate::collector::expected_interval_seconds(&[expression.to_owned()])
-            .and_then(|seconds| u64::try_from(seconds).ok())
-            .map(Duration::from_secs);
         let schedule = Self {
             expression: expression.to_owned(),
             cron,
-            interval,
         };
         schedule.next_after(Timestamp::UNIX_EPOCH)?;
         Some(schedule)
@@ -38,13 +31,6 @@ impl Schedule {
     #[must_use]
     pub fn expression(&self) -> &str {
         &self.expression
-    }
-
-    /// The longest legitimate gap between two occurrences, if it fires more
-    /// than once.
-    #[must_use]
-    pub const fn interval(&self) -> Option<Duration> {
-        self.interval
     }
 
     /// The most recent occurrence at or before `now`.
@@ -122,24 +108,6 @@ mod tests {
         assert_eq!(
             schedule.next_after(at("2026-12-02T00:00:00Z")),
             Some(at("2026-12-06T05:00:00Z"))
-        );
-    }
-
-    #[test]
-    fn the_interval_is_the_longest_gap() {
-        assert_eq!(
-            Schedule::parse("17 * * * *").and_then(|s| s.interval()),
-            Some(Duration::from_secs(3600))
-        );
-        assert_eq!(
-            Schedule::parse("0 */12 * * *").and_then(|s| s.interval()),
-            Some(Duration::from_secs(12 * 3600))
-        );
-        // Last day of the month: longest gap is Jan 31 -> Mar 31 skipping
-        // nothing, i.e. 31 days (Feb 28 -> Mar 31).
-        assert_eq!(
-            Schedule::parse("0 12 L * *").and_then(|s| s.interval()),
-            Some(Duration::from_secs(31 * 86_400))
         );
     }
 

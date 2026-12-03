@@ -20,6 +20,11 @@ pub enum ApiError {
     /// The request was understood and refused. Asking again will not help.
     #[error("rejected: {0}")]
     Rejected(String),
+    /// The thing asked about does not exist -- a deleted run, a missing
+    /// workflow file. Distinct from [`Self::Rejected`] because a run that is
+    /// gone is a terminal fact about it, not a refusal to answer.
+    #[error("not found: {0}")]
+    NotFound(String),
 }
 
 /// What validation needs to know about a repository.
@@ -56,8 +61,11 @@ impl WorkflowInfo {
 /// A run's lifecycle, collapsed to what the engine distinguishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunStatus {
-    /// Waiting for a runner: `queued`, `waiting`, `pending`, `requested`.
+    /// Waiting for a runner: `queued`, `pending`, `requested`.
     Queued,
+    /// Held for a deployment review. Not stuck: cancelling it would discard
+    /// the pending approval, so the queue timeout does not apply.
+    Waiting,
     InProgress,
     Completed,
 }
@@ -67,6 +75,7 @@ impl RunStatus {
     pub fn from_api(status: &str) -> Self {
         match status {
             "in_progress" => Self::InProgress,
+            "waiting" => Self::Waiting,
             "completed" => Self::Completed,
             _ => Self::Queued,
         }
@@ -82,6 +91,9 @@ pub struct RunInfo {
     /// `startup_failure`, `neutral`, `skipped`, `action_required`, `stale`.
     pub conclusion: Option<String>,
     pub event: String,
+    /// The branch or tag the run executed against.
+    #[serde(default)]
+    pub head_branch: Option<String>,
     pub created_at: Timestamp,
     /// 1 for the original run, incremented by every re-run.
     pub run_attempt: u32,
@@ -110,6 +122,19 @@ pub struct PullInfo {
     pub number: u64,
     pub head_ref: String,
     pub updated_at: Timestamp,
+}
+
+/// The open pull requests most recently updated, newest first.
+///
+/// `truncated` is set when the listing filled its page, so older-updated
+/// pull requests may exist beyond it. Because the listing is sorted by update
+/// time, everything updated after the last entry is present; a caller asking
+/// "was anything updated since T" can trust the answer unless the last entry
+/// is itself newer than T.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OpenPulls {
+    pub pulls: Vec<PullInfo>,
+    pub truncated: bool,
 }
 
 /// Everything the scheduler asks of GitHub. Repositories are `owner/name`.
@@ -166,8 +191,5 @@ pub trait SchedulerApi: Send + Sync {
 
     fn cancel(&self, repo: &str, run_id: u64) -> impl Future<Output = Result<(), ApiError>> + Send;
 
-    fn open_pulls(
-        &self,
-        repo: &str,
-    ) -> impl Future<Output = Result<Vec<PullInfo>, ApiError>> + Send;
+    fn open_pulls(&self, repo: &str) -> impl Future<Output = Result<OpenPulls, ApiError>> + Send;
 }

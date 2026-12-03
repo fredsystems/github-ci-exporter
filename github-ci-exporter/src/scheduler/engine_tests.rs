@@ -10,7 +10,7 @@ use jiff::Timestamp;
 
 use super::*;
 use crate::scheduler::{
-    api::{RepoInfo, WorkflowInfo},
+    api::{PullInfo, RepoInfo, WorkflowInfo},
     config::JobConfig,
 };
 
@@ -32,7 +32,20 @@ struct FakeState {
     cancels: Vec<u64>,
     infrastructure: HashMap<u64, bool>,
     pulls: HashMap<String, Vec<PullInfo>>,
+    pulls_truncated: bool,
     next_id: u64,
+    /// Every run listing fails.
+    listing_down: bool,
+    /// Runs that 404 when polled.
+    deleted: Vec<u64>,
+    /// Scripted answers to re-run requests; `None` means accept.
+    rerun_script: VecDeque<Option<ApiError>>,
+    /// Whether a cancel request actually stops the run.
+    cancel_ignored: bool,
+    /// When set, each dispatch records what the state file on disk said at
+    /// the moment the request went out.
+    state_file: Option<PathBuf>,
+    state_at_dispatch: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -68,6 +81,7 @@ impl Fake {
                         status,
                         conclusion: None,
                         event: event.to_owned(),
+                        head_branch: Some("main".to_owned()),
                         created_at,
                         run_attempt: 1,
                     },
@@ -133,6 +147,9 @@ impl SchedulerApi for Arc<Fake> {
     }
 
     async fn recent_runs(&self, repo: &str, _workflow: &str) -> Result<Vec<RunInfo>, ApiError> {
+        if self.with(|s| s.listing_down) {
+            return Err(ApiError::Transient("listing down".to_owned()));
+        }
         Ok(self.with(|s| {
             let mut runs: Vec<RunInfo> = s
                 .runs
@@ -146,6 +163,9 @@ impl SchedulerApi for Arc<Fake> {
     }
 
     async fn run(&self, _repo: &str, run_id: u64) -> Result<RunInfo, ApiError> {
+        if self.with(|s| s.deleted.contains(&run_id)) {
+            return Err(ApiError::NotFound("gone".to_owned()));
+        }
         self.with(|s| s.runs.get(&run_id).map(|(_, run)| run.clone()))
             .ok_or_else(|| ApiError::Rejected("no such run".to_owned()))
     }
@@ -162,6 +182,10 @@ impl SchedulerApi for Arc<Fake> {
         inputs: &BTreeMap<String, String>,
     ) -> DispatchOutcome {
         let scripted = self.with(|s| {
+            if let Some(path) = &s.state_file {
+                let on_disk = std::fs::read_to_string(path).unwrap_or_default();
+                s.state_at_dispatch.push(on_disk);
+            }
             s.dispatches.push((
                 repo.to_ascii_lowercase(),
                 workflow.to_owned(),
@@ -187,6 +211,10 @@ impl SchedulerApi for Arc<Fake> {
     }
 
     async fn rerun_failed_jobs(&self, _repo: &str, run_id: u64) -> Result<(), ApiError> {
+        let scripted = self.with(|s| s.rerun_script.pop_front().flatten());
+        if let Some(ApiError::Rejected(reason)) = scripted {
+            return Err(ApiError::Rejected(reason));
+        }
         self.with(|s| {
             s.reruns.push(run_id);
             if let Some((_, run)) = s.runs.get_mut(&run_id) {
@@ -195,17 +223,24 @@ impl SchedulerApi for Arc<Fake> {
                 run.conclusion = None;
             }
         });
-        Ok(())
+        // A transient answer still lets the re-run happen: the response was
+        // lost, not the request.
+        scripted.map_or(Ok(()), Err)
     }
 
     async fn cancel(&self, _repo: &str, run_id: u64) -> Result<(), ApiError> {
         self.with(|s| s.cancels.push(run_id));
-        self.complete(run_id, "cancelled");
+        if !self.with(|s| s.cancel_ignored) {
+            self.complete(run_id, "cancelled");
+        }
         Ok(())
     }
 
-    async fn open_pulls(&self, repo: &str) -> Result<Vec<PullInfo>, ApiError> {
-        Ok(self.with(|s| s.pulls.get(repo).cloned().unwrap_or_default()))
+    async fn open_pulls(&self, repo: &str) -> Result<OpenPulls, ApiError> {
+        Ok(self.with(|s| OpenPulls {
+            pulls: s.pulls.get(repo).cloned().unwrap_or_default(),
+            truncated: s.pulls_truncated,
+        }))
     }
 }
 
@@ -1013,9 +1048,60 @@ async fn a_run_stuck_in_the_queue_is_cancelled_and_redispatched() {
     );
     step(&mut engine, &fake, at("2026-12-06T05:46:00Z")).await;
     assert_eq!(fake.with(|s| s.cancels.clone()), [stuck]);
-    step(&mut engine, &fake, at("2026-12-06T05:51:30Z")).await;
-    step(&mut engine, &fake, at("2026-12-06T05:51:40Z")).await;
+    // The cancellation is confirmed on the next poll, then backoff, then a
+    // fresh dispatch.
+    step(&mut engine, &fake, at("2026-12-06T05:47:00Z")).await;
+    step(&mut engine, &fake, at("2026-12-06T05:52:30Z")).await;
+    step(&mut engine, &fake, at("2026-12-06T05:52:40Z")).await;
     assert_eq!(fake.dispatch_count(), 2);
+}
+
+#[tokio::test]
+async fn a_cancelled_run_keeps_its_slot_until_github_confirms_it_stopped() {
+    let mut cap_one = config(
+        Mode::Live,
+        vec![
+            job("a", &["fredsystems/a"], "0 5 * * 0"),
+            job("b", &["fredsystems/b"], "0 5 * * 0"),
+        ],
+    );
+    cap_one.max_in_flight_per_owner = 1;
+    let fake = Arc::new(Fake::default());
+    let mut engine = Engine::new(cap_one, Arc::clone(&fake), Store::in_memory());
+    step(&mut engine, &fake, at(BEFORE)).await;
+    step(&mut engine, &fake, at(DUE)).await;
+    assert_eq!(fake.dispatched_repos(), ["fredsystems/a"]);
+
+    // a sits in the queue; the cancel is accepted but does not take.
+    fake.with(|s| s.cancel_ignored = true);
+    step(&mut engine, &fake, at("2026-12-06T05:46:00Z")).await;
+    step(&mut engine, &fake, at("2026-12-06T05:47:00Z")).await;
+    step(&mut engine, &fake, at("2026-12-06T05:55:00Z")).await;
+    assert_eq!(
+        fake.dispatched_repos(),
+        ["fredsystems/a"],
+        "b must not start while a may still be running"
+    );
+
+    // It started after all: a is followed, not replaced.
+    let a_run = fake.with(|s| {
+        s.runs
+            .iter()
+            .find(|(_, (repo, _))| repo == "fredsystems/a")
+            .map(|(id, _)| *id)
+            .expect("a's run")
+    });
+    fake.set_status(a_run, RunStatus::InProgress);
+    step(&mut engine, &fake, at("2026-12-06T05:56:00Z")).await;
+    assert!(matches!(
+        state(&engine, "a", "fredsystems/a")
+            .current
+            .as_ref()
+            .expect("running")
+            .phase,
+        Phase::Tracking { run_id, .. } if run_id == a_run
+    ));
+    assert_eq!(fake.dispatch_count(), 1);
 }
 
 #[tokio::test]
@@ -1143,5 +1229,367 @@ async fn a_retry_does_not_wait_on_dependencies_again() {
     assert_eq!(
         cgw_dispatches, 2,
         "the retry went out despite the busy upstream"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Review hardening: no duplicate runs, no lost intent.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_dispatch_intent_is_on_disk_before_the_request_goes_out() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("scheduler.json");
+    let fake = Arc::new(Fake::default());
+    fake.with(|s| s.state_file = Some(path.clone()));
+    let mut engine = Engine::new(
+        config(
+            Mode::Live,
+            vec![job("weekly", &["fredsystems/nixos"], "0 5 * * 0")],
+        ),
+        Arc::clone(&fake),
+        Store::load(&path),
+    );
+    step(&mut engine, &fake, at(BEFORE)).await;
+    step(&mut engine, &fake, at(DUE)).await;
+    let on_disk = fake.with(|s| s.state_at_dispatch.clone());
+    assert_eq!(on_disk.len(), 1);
+    assert!(
+        on_disk[0].contains("\"locating\""),
+        "a crash during the request must find a locating record, not an unhandled occurrence: {}",
+        on_disk[0]
+    );
+}
+
+#[tokio::test]
+async fn a_lookup_that_keeps_failing_never_justifies_a_second_dispatch() {
+    let (mut engine, fake) = engine(
+        Mode::Live,
+        vec![job("weekly", &["fredsystems/nixos"], "0 5 * * 0")],
+    );
+    fake.with(|s| {
+        s.dispatch_script
+            .push_back(DispatchOutcome::Ambiguous("502".to_owned()));
+    });
+    step(&mut engine, &fake, at(BEFORE)).await;
+    step(&mut engine, &fake, at(DUE)).await;
+    fake.with(|s| s.listing_down = true);
+    for minute in 1..30 {
+        step(
+            &mut engine,
+            &fake,
+            at(&format!("2026-12-06T05:{minute:02}:00Z")),
+        )
+        .await;
+    }
+    assert_eq!(fake.dispatch_count(), 1);
+    assert!(matches!(
+        state(&engine, "weekly", "fredsystems/nixos")
+            .current
+            .as_ref()
+            .expect("still locating")
+            .phase,
+        Phase::Locating { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_run_that_existed_before_the_dispatch_is_never_mistaken_for_it() {
+    let (mut engine, fake) = engine(
+        Mode::Live,
+        vec![job("weekly", &["fredsystems/nixos"], "0 5 * * 0")],
+    );
+    step(&mut engine, &fake, at(BEFORE)).await;
+    // A human's dispatch finished 20 seconds before ours went out.
+    let theirs = fake.add_run(
+        "fredsystems/nixos",
+        "workflow_dispatch",
+        RunStatus::Completed,
+        at("2026-12-06T04:59:40Z"),
+    );
+    fake.complete(theirs, "success");
+    fake.with(|s| {
+        s.dispatch_script
+            .push_back(DispatchOutcome::Ambiguous("timeout".to_owned()));
+    });
+    step(&mut engine, &fake, at(DUE)).await;
+    step(&mut engine, &fake, at("2026-12-06T05:00:30Z")).await;
+    let current = state(&engine, "weekly", "fredsystems/nixos")
+        .current
+        .as_ref()
+        .expect("in progress");
+    assert_ne!(current.run_id, Some(theirs));
+}
+
+#[tokio::test]
+async fn adoption_requires_the_jobs_ref_and_a_scheduled_or_dispatched_run() {
+    let (mut engine, fake) = engine(
+        Mode::Live,
+        vec![job("weekly", &["fredsystems/nixos"], "0 5 * * 0")],
+    );
+    step(&mut engine, &fake, at(BEFORE)).await;
+    let on_branch = fake.add_run(
+        "fredsystems/nixos",
+        "workflow_dispatch",
+        RunStatus::InProgress,
+        at("2026-12-06T04:59:00Z"),
+    );
+    fake.with(|s| {
+        if let Some((_, run)) = s.runs.get_mut(&on_branch) {
+            run.head_branch = Some("some-feature".to_owned());
+        }
+    });
+    fake.add_run(
+        "fredsystems/nixos",
+        "pull_request",
+        RunStatus::InProgress,
+        at("2026-12-06T04:59:10Z"),
+    );
+    step(&mut engine, &fake, at(DUE)).await;
+    assert_eq!(fake.dispatch_count(), 1, "neither run does this job's work");
+}
+
+#[tokio::test]
+async fn jobs_sharing_a_workflow_never_adopt_each_others_runs() {
+    let mut auto = job("auto", &["fredsystems/nixos"], "0 5 * * 0");
+    auto.inputs = BTreeMap::from([("target".to_owned(), "auto".to_owned())]);
+    let mut manual = job("manual", &["fredsystems/nixos"], "0 6 * * 0");
+    manual.inputs = BTreeMap::from([("target".to_owned(), "manual".to_owned())]);
+    let (mut engine, fake) = engine(Mode::Live, vec![auto, manual]);
+    step(&mut engine, &fake, at(BEFORE)).await;
+    step(&mut engine, &fake, at(DUE)).await;
+    // auto is still running when manual comes due.
+    step(&mut engine, &fake, at("2026-12-06T06:00:00Z")).await;
+    let inputs: Vec<String> = fake.with(|s| {
+        s.dispatches
+            .iter()
+            .filter_map(|d| d.3.get("target").cloned())
+            .collect()
+    });
+    assert_eq!(inputs, ["auto", "manual"]);
+}
+
+#[tokio::test]
+async fn an_adopted_run_dates_the_dependency_watermark_from_its_own_start() {
+    let (mut engine, fake) = engine(Mode::Live, ordered_jobs());
+    step(&mut engine, &fake, at("2026-12-31T11:00:00Z")).await;
+    let started = at("2026-12-31T11:58:00Z");
+    fake.add_run(
+        "fredsystems/pre-commit-checks",
+        "workflow_dispatch",
+        RunStatus::InProgress,
+        started,
+    );
+    step(&mut engine, &fake, at(MONTH_END)).await;
+    assert_eq!(fake.dispatch_count(), 0, "adopted");
+    assert_eq!(
+        state(&engine, "precommit", "fredsystems/pre-commit-checks").last_started_at,
+        Some(started)
+    );
+}
+
+#[tokio::test]
+async fn a_full_page_of_newer_pull_requests_is_treated_as_unsettled() {
+    let (mut engine, fake) = engine(Mode::Live, ordered_jobs());
+    step(&mut engine, &fake, at("2026-12-31T11:00:00Z")).await;
+    step(&mut engine, &fake, at(MONTH_END)).await;
+    fake.complete(fake.last_run_id(), "success");
+    // A full page, every entry newer than the upstream start, none update-*:
+    // an update-* PR may be just past it.
+    fake.with(|s| {
+        s.pulls_truncated = true;
+        s.pulls.insert(
+            "fredsystems/pre-commit-checks".to_owned(),
+            vec![PullInfo {
+                number: 1,
+                head_ref: "renovate/x".to_owned(),
+                updated_at: at("2026-12-31T12:04:00Z"),
+            }],
+        );
+    });
+    step(&mut engine, &fake, at("2026-12-31T12:05:00Z")).await;
+    assert_eq!(fake.dispatch_count(), 1);
+}
+
+#[tokio::test]
+async fn a_dry_run_observation_survives_a_restart_into_live_without_being_cancelled() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("scheduler.json");
+    let jobs = vec![job("weekly", &["fredsystems/nixos"], "0 5 * * 0")];
+    let fake = Arc::new(Fake::default());
+
+    let mut dry = Engine::new(
+        config(Mode::DryRun, jobs.clone()),
+        Arc::clone(&fake),
+        Store::load(&path),
+    );
+    step(&mut dry, &fake, at(BEFORE)).await;
+    step(&mut dry, &fake, at(DUE)).await;
+    fake.add_run(
+        "fredsystems/nixos",
+        "schedule",
+        RunStatus::Queued,
+        at("2026-12-06T05:30:00Z"),
+    );
+    step(&mut dry, &fake, at("2026-12-06T05:31:00Z")).await;
+    drop(dry);
+
+    let mut live = Engine::new(
+        config(Mode::Live, jobs),
+        Arc::clone(&fake),
+        Store::load(&path),
+    );
+    // Long past the queue timeout: a run the scheduler started would be
+    // cancelled here. This one is GitHub's, and only observed.
+    step(&mut live, &fake, at("2026-12-06T07:00:00Z")).await;
+    assert!(fake.with(|s| s.cancels.is_empty()));
+    assert_eq!(fake.dispatch_count(), 0);
+}
+
+#[tokio::test]
+async fn a_rerun_plan_survives_a_restart_during_backoff() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("scheduler.json");
+    let jobs = vec![job("weekly", &["fredsystems/nixos"], "0 5 * * 0")];
+    let fake = Arc::new(Fake::default());
+
+    let mut first = Engine::new(
+        config(Mode::Live, jobs.clone()),
+        Arc::clone(&fake),
+        Store::load(&path),
+    );
+    step(&mut first, &fake, at(BEFORE)).await;
+    step(&mut first, &fake, at(DUE)).await;
+    let run = fake.last_run_id();
+    fake.with(|s| {
+        s.infrastructure.insert(run, true);
+    });
+    fake.complete(run, "failure");
+    step(&mut first, &fake, at("2026-12-06T05:01:00Z")).await;
+    drop(first);
+
+    let mut second = Engine::new(
+        config(Mode::Live, jobs),
+        Arc::clone(&fake),
+        Store::load(&path),
+    );
+    step(&mut second, &fake, at("2026-12-06T05:06:30Z")).await;
+    step(&mut second, &fake, at("2026-12-06T05:06:40Z")).await;
+    assert_eq!(fake.with(|s| s.reruns.clone()), [run]);
+    assert_eq!(
+        fake.dispatch_count(),
+        1,
+        "still a re-run, not a fresh dispatch"
+    );
+}
+
+async fn failed_on_infrastructure() -> (Engine<Arc<Fake>>, Arc<Fake>, u64) {
+    let (mut engine, fake) = dispatched_one(Mode::Live).await;
+    let run = fake.last_run_id();
+    fake.with(|s| {
+        s.infrastructure.insert(run, true);
+    });
+    fake.complete(run, "failure");
+    step(&mut engine, &fake, at("2026-12-06T05:01:00Z")).await;
+    (engine, fake, run)
+}
+
+#[tokio::test]
+async fn an_ambiguous_rerun_is_confirmed_by_polling_not_duplicated() {
+    let (mut engine, fake, run) = failed_on_infrastructure().await;
+    fake.with(|s| {
+        s.rerun_script
+            .push_back(Some(ApiError::Transient("timeout".to_owned())));
+    });
+    step(&mut engine, &fake, at("2026-12-06T05:06:30Z")).await;
+    step(&mut engine, &fake, at("2026-12-06T05:06:40Z")).await;
+    step(&mut engine, &fake, at("2026-12-06T05:07:00Z")).await;
+    assert_eq!(
+        fake.dispatch_count(),
+        1,
+        "the accepted re-run is not duplicated"
+    );
+    assert!(matches!(
+        state(&engine, "weekly", "fredsystems/nixos")
+            .current
+            .as_ref()
+            .expect("in progress")
+            .phase,
+        Phase::Tracking { run_id, attempt: 2, .. } if run_id == run
+    ));
+}
+
+#[tokio::test]
+async fn a_refused_rerun_falls_back_to_a_fresh_dispatch() {
+    let (mut engine, fake, _) = failed_on_infrastructure().await;
+    fake.with(|s| {
+        s.rerun_script
+            .push_back(Some(ApiError::Rejected("too old".to_owned())));
+    });
+    step(&mut engine, &fake, at("2026-12-06T05:06:30Z")).await;
+    step(&mut engine, &fake, at("2026-12-06T05:06:40Z")).await;
+    assert_eq!(fake.dispatch_count(), 2);
+}
+
+#[tokio::test]
+async fn a_deleted_run_ends_the_occurrence_and_frees_the_task() {
+    let (mut engine, fake) = dispatched_one(Mode::Live).await;
+    let run = fake.last_run_id();
+    fake.with(|s| s.deleted.push(run));
+    step(&mut engine, &fake, at("2026-12-06T05:01:00Z")).await;
+    let state = state(&engine, "weekly", "fredsystems/nixos");
+    assert_eq!(state.last_outcome, Some(Outcome::RunMissing));
+    assert!(state.current.is_none());
+    assert_eq!(fake.dispatch_count(), 1, "not redispatched");
+}
+
+#[tokio::test]
+async fn a_run_waiting_for_deployment_approval_is_not_cancelled() {
+    let (mut engine, fake) = dispatched_one(Mode::Live).await;
+    fake.set_status(fake.last_run_id(), RunStatus::Waiting);
+    step(&mut engine, &fake, at("2026-12-06T08:00:00Z")).await;
+    assert!(fake.with(|s| s.cancels.is_empty()));
+}
+
+#[tokio::test]
+async fn a_dry_run_does_not_attribute_the_next_occurrences_run_to_this_one() {
+    let (mut engine, fake) = engine(
+        Mode::DryRun,
+        vec![job("hourly", &["fredsystems/nixos"], "17 * * * *")],
+    );
+    step(&mut engine, &fake, at("2026-12-06T04:00:00Z")).await;
+    step(&mut engine, &fake, at("2026-12-06T04:17:00Z")).await;
+    // GitHub skips 04:17 entirely and fires 05:17 on time.
+    fake.add_run(
+        "fredsystems/nixos",
+        "schedule",
+        RunStatus::Queued,
+        at("2026-12-06T05:17:05Z"),
+    );
+    step(&mut engine, &fake, at("2026-12-06T05:17:30Z")).await;
+    let state = state(&engine, "hourly", "fredsystems/nixos");
+    assert_eq!(state.last_github_lag_seconds, None);
+}
+
+#[tokio::test]
+async fn a_shared_workflow_does_not_adopt_an_untracked_run_it_cannot_identify() {
+    let mut auto = job("auto", &["fredsystems/nixos"], "0 5 * * 0");
+    auto.inputs = BTreeMap::from([("target".to_owned(), "auto".to_owned())]);
+    let mut manual = job("manual", &["fredsystems/nixos"], "0 6 1 * *");
+    manual.inputs = BTreeMap::from([("target".to_owned(), "manual".to_owned())]);
+    let (mut engine, fake) = engine(Mode::Live, vec![auto, manual]);
+    step(&mut engine, &fake, at("2026-12-06T04:00:00Z")).await;
+    // Somebody dispatched update-flakes by hand, with unknown inputs.
+    fake.add_run(
+        "fredsystems/nixos",
+        "workflow_dispatch",
+        RunStatus::InProgress,
+        at("2026-12-06T04:58:00Z"),
+    );
+    step(&mut engine, &fake, at(DUE)).await;
+    assert_eq!(
+        fake.dispatch_count(),
+        1,
+        "auto cannot tell whether that run had its inputs, so it dispatches its own"
     );
 }
