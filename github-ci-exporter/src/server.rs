@@ -484,9 +484,7 @@ mod tests {
         scheduler_app_with(FireAccess::Allowed).await
     }
 
-    async fn scheduler_app_with(fire: FireAccess) -> Router {
-        let (metrics, registry) = Metrics::new();
-        let publisher = Publisher::new(metrics, registry);
+    fn scheduler_engine() -> crate::scheduler::Engine<Unreachable> {
         let config = crate::scheduler::SchedulerConfig {
             mode: crate::scheduler::Mode::DryRun,
             token_files: std::collections::BTreeMap::from([(
@@ -508,15 +506,19 @@ mod tests {
             }],
             ..crate::scheduler::SchedulerConfig::default()
         };
-        let engine = crate::scheduler::Engine::new(
-            config,
-            Unreachable,
-            crate::scheduler::Store::in_memory(),
-        );
-        let handle = crate::scheduler::spawn(
-            engine,
+        crate::scheduler::Engine::new(config, Unreachable, crate::scheduler::Store::in_memory())
+    }
+
+    async fn scheduler_app_with(fire: FireAccess) -> Router {
+        let (metrics, registry) = Metrics::new();
+        let publisher = Publisher::new(metrics, registry);
+        // The trigger is dropped, so this scheduler never shuts down.
+        let (_, shutdown) = crate::lifecycle::channel();
+        let (handle, _task) = crate::scheduler::spawn(
+            scheduler_engine(),
             publisher.clone(),
             std::time::Duration::from_secs(3600),
+            shutdown,
         );
         // The first tick runs immediately; wait for its snapshot.
         for _ in 0..200 {
@@ -527,6 +529,33 @@ mod tests {
         }
         assert!(handle.snapshot().is_some(), "first tick never completed");
         router_with_scheduler(publisher, Some(handle), fire)
+    }
+
+    #[tokio::test]
+    async fn the_scheduler_stops_on_shutdown_while_the_server_still_holds_its_handle() {
+        let (metrics, registry) = Metrics::new();
+        let publisher = Publisher::new(metrics, registry);
+        let (trigger, shutdown) = crate::lifecycle::channel();
+        let (handle, task) = crate::scheduler::spawn(
+            scheduler_engine(),
+            publisher,
+            std::time::Duration::from_secs(3600),
+            shutdown,
+        );
+        for _ in 0..200 {
+            if handle.snapshot().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(handle.snapshot().is_some(), "first tick never completed");
+
+        trigger.trigger();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("the scheduler must not wait out its hour-long tick interval")
+            .expect("the scheduler task panicked");
+        drop(handle);
     }
 
     async fn send(app: Router, method: &str, uri: &str) -> (StatusCode, serde_json::Value) {

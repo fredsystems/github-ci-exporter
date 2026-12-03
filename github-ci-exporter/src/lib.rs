@@ -22,6 +22,7 @@ pub mod collector;
 pub mod config;
 pub mod flake;
 pub mod github;
+pub mod lifecycle;
 pub mod metrics;
 pub mod model;
 pub mod scheduler;
