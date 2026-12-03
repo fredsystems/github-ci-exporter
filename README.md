@@ -616,7 +616,10 @@ A job is a workflow, a 5-field cron in UTC, and the repositories it runs in:
 [scheduler]
 mode = "dry-run"                 # off | dry-run | live
 max_in_flight_per_owner = 5
-token_files = { fredsystems = "/run/credentials/.../dispatch-fredsystems" }
+
+[scheduler.token_files]
+fredsystems = "/run/credentials/.../dispatch-fredsystems"
+sdr-enthusiasts = "/run/credentials/.../dispatch-sdr-enthusiasts"
 
 [[scheduler.jobs]]
 name = "pre-commit-checks"
@@ -650,10 +653,13 @@ What it does beyond firing on time:
 - **Spreading.** At most `max_in_flight_per_owner` dispatched runs are
   unfinished per owner. GitHub's limit is on concurrent jobs, so the throttle
   is on concurrency, not on a time window.
-- **No duplicates.** Before a first dispatch, a run already queued or in
-  progress on the job's ref, from a schedule or a dispatch, is adopted instead
-  -- unless two jobs share the workflow in that repository, since their runs
-  cannot be told apart. Every write is preceded by a persisted record of its
+- **No duplicates.** Before a first dispatch, GitHub's own scheduled run of the
+  workflow, if one is queued or in progress on the job's ref, is adopted
+  instead -- but only for a job with no inputs, since a scheduled run uses the
+  input defaults, and not where two jobs share the workflow in that
+  repository. A dispatched run's inputs are not visible, so one is never
+  adopted. Only one dispatch per workflow and repository is ever awaiting
+  identification at a time. Every write is preceded by a persisted record of its
   intent, so a crash mid-request is reconciled on restart rather than
   repeated. Dispatches go out with `return_run_details`; one that fails
   ambiguously (a `5xx` may still have created the run) is resolved by looking
