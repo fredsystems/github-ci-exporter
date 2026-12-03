@@ -18,6 +18,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
     time::Duration,
 };
 
@@ -136,7 +137,42 @@ pub struct Engine<A> {
     fires: Vec<TaskKey>,
     /// Tasks whose dependencies held them back on the last tick.
     blocked: HashSet<TaskKey>,
+    /// When the last tick *completed*.
     last_tick: Option<Timestamp>,
+    clock: Clock,
+}
+
+/// The current time, read where the moment matters rather than once per
+/// tick.
+///
+/// A tick's `now` is sampled before any of its API calls, and a tick that
+/// polls many runs can take a while. The start of a locate window and the
+/// tick-completion gauge are two places where that staleness is wrong: the
+/// first would make a dispatch look older than it is and invite a premature
+/// redispatch. Injectable so tests stay on their own timeline.
+#[derive(Clone)]
+pub struct Clock(Arc<dyn Fn() -> Timestamp + Send + Sync>);
+
+impl Clock {
+    #[must_use]
+    pub fn system() -> Self {
+        Self(Arc::new(Timestamp::now))
+    }
+
+    #[must_use]
+    pub fn from_fn(read: impl Fn() -> Timestamp + Send + Sync + 'static) -> Self {
+        Self(Arc::new(read))
+    }
+
+    fn now(&self) -> Timestamp {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Clock")
+    }
 }
 
 impl<A: SchedulerApi> Engine<A> {
@@ -169,7 +205,15 @@ impl<A: SchedulerApi> Engine<A> {
             fires: Vec::new(),
             blocked: HashSet::new(),
             last_tick: None,
+            clock: Clock::system(),
         }
+    }
+
+    /// Replaces the system clock, for tests.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
     }
 
     #[must_use]
@@ -364,12 +408,12 @@ impl<A: SchedulerApi> Engine<A> {
 
     /// Runs one scheduling pass. See the module documentation for the order.
     pub async fn tick(&mut self, now: Timestamp) {
-        self.last_tick = Some(now);
         self.queue_fires(now);
         self.detect_due(now);
         self.advance(now).await;
         self.dispatch_waiting(now).await;
         self.persist();
+        self.last_tick = Some(self.clock.now());
     }
 
     /// Saves the task table, and reports whether that worked.
@@ -468,8 +512,18 @@ impl<A: SchedulerApi> Engine<A> {
                         self.set_phase(&key, Phase::Waiting);
                     }
                 }
-                Phase::Locating { since, exclude } => {
-                    self.locate(&key, &target, since, &exclude, now).await;
+                Phase::Locating {
+                    since,
+                    exclude,
+                    git_ref,
+                } => {
+                    // The ref recorded with the request, not whatever
+                    // validation says now.
+                    let requested = Target {
+                        git_ref: git_ref.or(target.git_ref),
+                        ..target
+                    };
+                    self.locate(&key, &requested, since, &exclude, now).await;
                 }
                 Phase::Tracking {
                     run_id,
@@ -485,8 +539,9 @@ impl<A: SchedulerApi> Engine<A> {
                     };
                     self.track(&key, &target.repo, run, now).await;
                 }
-                Phase::Cancelling { run_id } => {
-                    self.cancelling(&key, &target.repo, run_id, now).await;
+                Phase::Cancelling { run_id, refused } => {
+                    self.cancelling(&key, &target.repo, (run_id, refused), now)
+                        .await;
                 }
                 Phase::ConfirmingRerun {
                     run_id,
@@ -523,7 +578,15 @@ impl<A: SchedulerApi> Engine<A> {
                 return;
             }
         };
-        if let Some(run) = earliest_dispatch_since(&runs, since, exclude, target.git_ref.as_deref())
+        // A run another task already follows is that task's, whatever its
+        // timing says.
+        let followed = self.followed_runs();
+        let candidates: Vec<RunInfo> = runs
+            .into_iter()
+            .filter(|run| !followed.contains(&run.id))
+            .collect();
+        if let Some(run) =
+            earliest_dispatch_since(&candidates, since, exclude, target.git_ref.as_deref())
         {
             info!(
                 job = key.job,
@@ -571,6 +634,7 @@ impl<A: SchedulerApi> Engine<A> {
         match info.status {
             RunStatus::Queued => {
                 if !run.observed
+                    && self.may_write(key)
                     && now.duration_since(run.since).unsigned_abs() > self.config.queued_timeout
                 {
                     warn!(
@@ -588,17 +652,48 @@ impl<A: SchedulerApi> Engine<A> {
     }
 
     async fn request_cancel(&mut self, key: &TaskKey, repo: &str, run_id: u64) {
-        if let Err(error) = self.api.cancel(repo, run_id).await {
-            warn!(repo, run_id, %error, "cancel request failed; will ask again while waiting");
-        }
-        self.set_phase(key, Phase::Cancelling { run_id });
+        let refused = self.send_cancel(repo, run_id).await;
+        self.set_phase(key, Phase::Cancelling { run_id, refused });
         self.persist();
+    }
+
+    /// Asks GitHub to cancel, and reports whether it definitively refused.
+    async fn send_cancel(&self, repo: &str, run_id: u64) -> bool {
+        match self.api.cancel(repo, run_id).await {
+            Ok(()) => false,
+            Err(ApiError::Rejected(reason)) => {
+                warn!(
+                    repo,
+                    run_id, reason, "GitHub refused the cancel; waiting for the run instead"
+                );
+                true
+            }
+            Err(error) => {
+                warn!(repo, run_id, %error, "cancel request failed; will ask again while waiting");
+                false
+            }
+        }
+    }
+
+    /// Whether the scheduler may write for this occurrence: in live mode, or
+    /// for a manual fire. A run restored into a dry run -- dispatched while
+    /// live, before a restart -- is still followed, but nothing is cancelled
+    /// or re-sent on its behalf.
+    fn may_write(&self, key: &TaskKey) -> bool {
+        self.config.mode == Mode::Live || self.current(key).is_some_and(|c| c.manual)
     }
 
     /// Holds the slot of a run asked to cancel until GitHub reports it
     /// stopped. Only a confirmed cancellation leads to a replacement; a run
     /// that started meanwhile is followed, and one that finished is judged.
-    async fn cancelling(&mut self, key: &TaskKey, repo: &str, run_id: u64, now: Timestamp) {
+    /// A definitively refused cancel is not sent again, only polled.
+    async fn cancelling(
+        &mut self,
+        key: &TaskKey,
+        repo: &str,
+        (run_id, refused): (u64, bool),
+        now: Timestamp,
+    ) {
         match self.api.run(repo, run_id).await {
             Ok(info) => match info.status {
                 RunStatus::Completed if info.conclusion.as_deref() == Some("cancelled") => {
@@ -613,8 +708,15 @@ impl<A: SchedulerApi> Engine<A> {
                     self.start_tracking(key, run_id, info.run_attempt, now, false);
                 }
                 RunStatus::Queued => {
-                    if let Err(error) = self.api.cancel(repo, run_id).await {
-                        debug!(repo, run_id, %error, "cancel request failed again");
+                    if !refused && self.may_write(key) && self.send_cancel(repo, run_id).await {
+                        self.set_phase(
+                            key,
+                            Phase::Cancelling {
+                                run_id,
+                                refused: true,
+                            },
+                        );
+                        self.persist();
                     }
                 }
             },
@@ -757,7 +859,13 @@ impl<A: SchedulerApi> Engine<A> {
                     return;
                 }
             }
-            Err(error) => debug!(repo = target.repo, %error, "could not list runs while observing"),
+            Err(error) => {
+                // Not evidence that GitHub skipped it. The window is fixed by
+                // `deadline`, so a later successful lookup still answers
+                // exactly the same question; keep asking.
+                debug!(repo = target.repo, %error, "could not list runs while observing");
+                return;
+            }
         }
         if now >= deadline {
             warn!(job = key.job, repo = target.repo, %due, "GitHub never ran this scheduled occurrence");
@@ -951,18 +1059,21 @@ impl<A: SchedulerApi> Engine<A> {
         (run_id, next_attempt): (u64, u32),
         now: Timestamp,
     ) -> bool {
-        // Intent first, so a crash after the request polls for the attempt
-        // rather than writing again.
+        let saved = self.store.tasks.get(key).cloned();
+        // The attempt is reserved in the same save as the intent: a restart
+        // after GitHub accepted the re-run must neither poll for it as though
+        // it were free nor grant one attempt more than max_attempts.
+        self.mark_attempt(key, now, now);
         self.set_phase(
             key,
             Phase::ConfirmingRerun {
                 run_id,
                 next_attempt,
-                since: now,
+                since: self.clock.now(),
             },
         );
         if !self.persist() {
-            self.set_phase(key, Phase::Waiting);
+            self.restore(key, saved);
             return false;
         }
         match self.api.rerun_failed_jobs(&target.repo, run_id).await {
@@ -973,7 +1084,6 @@ impl<A: SchedulerApi> Engine<A> {
                     run_id,
                     "re-ran failed jobs"
                 );
-                self.mark_attempt(key, now, now);
                 self.start_tracking(key, run_id, next_attempt, now, false);
             }
             Err(ApiError::Transient(reason)) => {
@@ -986,10 +1096,19 @@ impl<A: SchedulerApi> Engine<A> {
                     reason,
                     "re-run outcome unknown; confirming"
                 );
-                self.mark_attempt(key, now, now);
             }
             Err(error) => {
                 warn!(job = key.job, repo = target.repo, run_id, %error, "re-run refused; dispatching a fresh run instead");
+                // Refused, so nothing was spent: give the attempt back, and
+                // record the fallback before trying it, so a failed listing
+                // or a restart resumes the fresh dispatch rather than the
+                // refused re-run.
+                self.restore(key, saved);
+                if let Some(current) = self.current_mut(key) {
+                    current.retry = Some(Retry::Redispatch);
+                    current.phase = Phase::Waiting;
+                }
+                self.persist();
                 return self
                     .fresh_dispatch(key, &target.repo, git_ref, job, false, now)
                     .await;
@@ -1008,6 +1127,17 @@ impl<A: SchedulerApi> Engine<A> {
         first: bool,
         now: Timestamp,
     ) -> bool {
+        // While another dispatch of this workflow in this repository is still
+        // unattributed, a second one could be located as the first's run (or
+        // the first's as this one's). One unresolved dispatch per workflow
+        // keeps attribution unambiguous; this one waits a tick or two.
+        if self.unresolved_dispatch_elsewhere(key, &job.workflow) {
+            debug!(
+                job = key.job,
+                repo, "another dispatch of this workflow is still being located; waiting"
+            );
+            return false;
+        }
         // Listed before every dispatch: to adopt on a first attempt, and to
         // know which runs already existed so the new one cannot be confused
         // with them.
@@ -1023,7 +1153,7 @@ impl<A: SchedulerApi> Engine<A> {
                 job = key.job,
                 repo,
                 run_id = run.id,
-                "adopting a run already in progress"
+                "adopting GitHub's own scheduled run"
             );
             let (id, attempt, created) = (run.id, run.run_attempt, run.created_at);
             // The dependency watermark is when the adopted run began: it may
@@ -1034,19 +1164,28 @@ impl<A: SchedulerApi> Engine<A> {
             return true;
         }
 
+        let saved = self.store.tasks.get(key).cloned();
         self.mark_attempt(key, now, now);
+        // Read at the last moment before the request, not the tick's start: a
+        // window that opens early can close before GitHub has listed a run
+        // that was in fact created. Never later than the request either,
+        // since it is the lower bound a matching run must have been created
+        // after.
+        let since = self.clock.now();
         self.set_phase(
             key,
             Phase::Locating {
-                since: now,
+                since,
                 exclude: runs.iter().map(|run| run.id).collect(),
+                git_ref: Some(git_ref.to_owned()),
             },
         );
         if !self.persist() {
             // Without the intent on disk a restart could dispatch this
-            // occurrence again, so nothing is sent. With no request out, the
-            // locate window finds nothing and the attempt is retried.
-            return true;
+            // occurrence again, so nothing is sent -- and nothing is spent:
+            // the occurrence goes back to exactly where it was.
+            self.restore(key, saved);
+            return false;
         }
 
         match self
@@ -1078,13 +1217,57 @@ impl<A: SchedulerApi> Engine<A> {
         true
     }
 
-    /// A run already in progress that does this occurrence's work.
+    /// Puts a task's state back to a snapshot taken before a write that was
+    /// abandoned.
+    fn restore(&mut self, key: &TaskKey, saved: Option<TaskState>) {
+        match saved {
+            Some(state) => {
+                self.store.tasks.insert(key.clone(), state);
+            }
+            None => {
+                self.store.tasks.remove(key);
+            }
+        }
+    }
+
+    /// Whether another task has a dispatch of `workflow` in the same
+    /// repository whose run has not been identified yet.
+    fn unresolved_dispatch_elsewhere(&self, key: &TaskKey, workflow: &str) -> bool {
+        self.store.tasks.iter().any(|(other, state)| {
+            other != key
+                && other.repo == key.repo
+                && self
+                    .tasks
+                    .get(other)
+                    .and_then(|task| self.config.jobs.get(task.job))
+                    .is_some_and(|job| job.workflow == workflow)
+                && state
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| matches!(c.phase, Phase::Locating { .. }))
+        })
+    }
+
+    /// Runs some task is already following.
+    fn followed_runs(&self) -> HashSet<u64> {
+        self.store
+            .tasks
+            .values()
+            .filter_map(|state| state.current.as_ref()?.run_id)
+            .collect()
+    }
+
+    /// GitHub's own scheduled run of this workflow, if one is in progress and
+    /// provably does this occurrence's work.
     ///
-    /// It must be on the job's ref, triggered by a schedule or a dispatch (not
-    /// a push or a pull request), and not already followed by another task.
-    /// Where two jobs share one workflow in one repository -- nixos runs
-    /// `update-flakes` with different inputs weekly and monthly -- their runs
-    /// cannot be told apart, so neither adopts.
+    /// Only `schedule` runs qualify, and only for a job with no inputs: a
+    /// scheduled run uses the workflow's input defaults, which is exactly
+    /// what an input-less dispatch would send. A dispatched run's inputs are
+    /// not visible in the runs listing, so no `workflow_dispatch` run -- a
+    /// human's, or another job's -- is ever taken as equivalent. Where two
+    /// jobs share one workflow in one repository, even a scheduled run cannot
+    /// be attributed to either, so neither adopts. The run must also be on
+    /// the job's ref and not followed by another task.
     fn adoptable<'r>(
         &self,
         key: &TaskKey,
@@ -1092,6 +1275,9 @@ impl<A: SchedulerApi> Engine<A> {
         job: &JobConfig,
         runs: &'r [RunInfo],
     ) -> Option<&'r RunInfo> {
+        if !job.inputs.is_empty() {
+            return None;
+        }
         let sharing = self
             .tasks
             .iter()
@@ -1107,15 +1293,10 @@ impl<A: SchedulerApi> Engine<A> {
         if sharing > 1 {
             return None;
         }
-        let followed: HashSet<u64> = self
-            .store
-            .tasks
-            .values()
-            .filter_map(|state| state.current.as_ref()?.run_id)
-            .collect();
+        let followed = self.followed_runs();
         runs.iter().find(|run| {
             run.status != RunStatus::Completed
-                && matches!(run.event.as_str(), "schedule" | "workflow_dispatch")
+                && run.event == "schedule"
                 && run.head_branch.as_deref() == Some(git_ref)
                 && !followed.contains(&run.id)
         })

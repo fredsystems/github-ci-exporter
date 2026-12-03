@@ -151,6 +151,11 @@ pub enum Phase {
         since: Timestamp,
         #[serde(default)]
         exclude: Vec<u64>,
+        /// The ref the dispatch was sent for. Recorded with the request so
+        /// reconciliation matches what was asked for, even if validation is
+        /// pending after a restart or the default branch has since changed.
+        #[serde(default)]
+        git_ref: Option<String>,
     },
     /// Following a run to completion. `attempt` is the `run_attempt` the run
     /// must reach before its conclusion counts, so a re-run is not judged by
@@ -171,8 +176,13 @@ pub enum Phase {
     /// A run stuck in the queue was asked to cancel. Its slot is held until
     /// GitHub confirms it is no longer running: a `202` only means the request
     /// was accepted, and a run that started in the meantime is followed
-    /// rather than replaced.
-    Cancelling { run_id: u64 },
+    /// rather than replaced. `refused` records that GitHub definitively
+    /// refused the cancel, after which it is not asked again -- only polled.
+    Cancelling {
+        run_id: u64,
+        #[serde(default)]
+        refused: bool,
+    },
     /// A re-run of failed jobs was requested without a clear answer. The run
     /// is polled for `next_attempt`; nothing else is written until that
     /// settles, so an accepted re-run is never duplicated by a fresh dispatch.
