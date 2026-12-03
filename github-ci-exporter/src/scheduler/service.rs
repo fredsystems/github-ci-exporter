@@ -114,13 +114,15 @@ async fn run<A: SchedulerApi>(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        // Requests ahead of the ticker: a pass that overruns the tick leaves
+        // the ticker ready every time, and would starve them into timeouts.
+        // Every iteration ends in a pass, so the ticker cannot be starved.
         tokio::select! {
             biased;
             () = shutdown.requested() => {
                 info!("workflow scheduler stopped");
                 return;
             }
-            _ = ticker.tick() => {}
             request = requests.recv() => {
                 let Some((key, reply)) = request else {
                     // Every handle is gone, so the server has stopped.
@@ -140,6 +142,7 @@ async fn run<A: SchedulerApi>(
                 // Accepted or not, tick now: an accepted fire should
                 // dispatch immediately rather than at the next minute.
             }
+            _ = ticker.tick() => {}
         }
 
         let now = Timestamp::now();
