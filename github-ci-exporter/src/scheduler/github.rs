@@ -62,10 +62,15 @@ impl GitHubApi {
     }
 }
 
-/// Whether a `403` is GitHub's secondary rate limit, which is a reason to
-/// wait, rather than a permissions refusal, which is not.
-fn is_rate_limit(status: StatusCode, body: &str) -> bool {
-    status == StatusCode::TOO_MANY_REQUESTS
+/// Whether a response is GitHub throttling, a reason to wait, rather than a
+/// permissions refusal, which is not.
+///
+/// Decided by the client from status and headers (`throttled`, see
+/// [`crate::github::client::is_throttled`]). The body's wording is only a
+/// fallback for a throttled response that arrives without the headers.
+fn is_rate_limit(status: StatusCode, throttled: bool, body: &str) -> bool {
+    throttled
+        || status == StatusCode::TOO_MANY_REQUESTS
         || (status == StatusCode::FORBIDDEN && body.to_ascii_lowercase().contains("rate limit"))
 }
 
@@ -74,9 +79,12 @@ fn classify(error: &ClientError) -> ApiError {
         ClientError::Status { status, .. } if status.as_u16() == 404 => {
             ApiError::NotFound(error.to_string())
         }
-        ClientError::Status { status, body, .. } if is_rate_limit(*status, body) => {
-            ApiError::Transient(error.to_string())
-        }
+        ClientError::Status {
+            status,
+            body,
+            throttled,
+            ..
+        } if is_rate_limit(*status, *throttled, body) => ApiError::Transient(error.to_string()),
         ClientError::Status { status, .. } if status.is_client_error() => {
             ApiError::Rejected(error.to_string())
         }
@@ -384,7 +392,7 @@ impl SchedulerApi for GitHubApi {
             }
             // A secondary rate limit arrives as 403 or 429. Nothing was
             // created, but treating it as ambiguous costs only a lookup.
-            status if is_rate_limit(status, &response.body) => {
+            status if is_rate_limit(status, response.throttled, &response.body) => {
                 DispatchOutcome::Ambiguous(format!("{}: {}", response.status, response.body))
             }
             status if status.is_client_error() => DispatchOutcome::Rejected(format!(
@@ -449,7 +457,9 @@ async fn post_expecting_success(client: &Client, path: &str) -> Result<(), ApiEr
         .map_err(|e| classify(&e))?;
     if response.status.is_success() {
         Ok(())
-    } else if response.status.is_server_error() || is_rate_limit(response.status, &response.body) {
+    } else if response.status.is_server_error()
+        || is_rate_limit(response.status, response.throttled, &response.body)
+    {
         Err(ApiError::Transient(response.status.to_string()))
     } else if response.status == StatusCode::NOT_FOUND {
         Err(ApiError::NotFound(response.status.to_string()))
@@ -836,6 +846,46 @@ mod tests {
             .await
             .expect("ok");
         assert!(pulls.truncated);
+    }
+
+    #[tokio::test]
+    async fn a_throttled_403_is_recognised_by_its_headers_not_its_wording() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/repos/fredsystems/x/actions/workflows/w.yaml/dispatches",
+            ))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("retry-after", "60")
+                    .set_body_string("Please slow down"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/repos/fredsystems/y/actions/workflows/w.yaml/dispatches",
+            ))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_string("Resource not accessible by personal access token"),
+            )
+            .mount(&server)
+            .await;
+        let api = api_for(&server);
+        assert!(matches!(
+            api.dispatch("fredsystems/x", "w.yaml", "main", &BTreeMap::new())
+                .await,
+            DispatchOutcome::Ambiguous(_)
+        ));
+        assert!(
+            matches!(
+                api.dispatch("fredsystems/y", "w.yaml", "main", &BTreeMap::new())
+                    .await,
+                DispatchOutcome::Rejected(_)
+            ),
+            "a permissions 403 is still a refusal"
+        );
     }
 
     #[tokio::test]

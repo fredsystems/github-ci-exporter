@@ -173,12 +173,18 @@ pub enum Phase {
     /// `observed` marks a run the scheduler did not start and must never act
     /// on: GitHub's own scheduled run, watched in a dry run. Persisted, so a
     /// restart into live mode does not start cancelling it.
+    ///
+    /// `poll_failing_since` is set while polls of the run keep failing and
+    /// cleared by the next one that succeeds, so a healthy long run is never
+    /// abandoned but one GitHub cannot report on is, as `unresolved`.
     Tracking {
         run_id: u64,
         attempt: u32,
         since: Timestamp,
         #[serde(default)]
         observed: bool,
+        #[serde(default)]
+        poll_failing_since: Option<Timestamp>,
     },
     /// A run stuck in the queue was asked to cancel. Its slot is held until
     /// GitHub confirms it is no longer running: a `202` only means the request
@@ -386,6 +392,7 @@ mod tests {
             attempt: 1,
             since: due,
             observed: false,
+            poll_failing_since: None,
         };
         store.tasks.insert(
             TaskKey::new("weekly", "SDR-Enthusiasts/Docker-Tar1090"),
@@ -434,6 +441,7 @@ mod tests {
             attempt: 1,
             since: due,
             observed: true,
+            poll_failing_since: None,
         };
         for (job, current) in [("a", backing_off), ("b", observing)] {
             store.tasks.insert(

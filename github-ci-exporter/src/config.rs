@@ -995,6 +995,7 @@ mod tests {
             after: Vec::new(),
             max_wait: None,
             settle_pr_prefix: "update-".to_owned(),
+            adopt_scheduled_runs: false,
         });
         assert!(matches!(
             config.validate(),

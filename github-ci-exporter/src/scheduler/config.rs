@@ -185,6 +185,17 @@ pub struct JobConfig {
     /// string disables the check, so a dependent waits only for the run.
     #[serde(default = "default_settle_pr_prefix")]
     pub settle_pr_prefix: String,
+
+    /// Whether GitHub's own scheduled run of this workflow may stand in for
+    /// a dispatch, while the file still has its `schedule:` block.
+    ///
+    /// Off by default, because the two triggers are not equivalent in
+    /// general: a scheduled run gets no `inputs` context, and a workflow may
+    /// branch on `github.event_name` or `github.event.schedule` (nixos'
+    /// update-flakes does). Turn it on only for a workflow that does the same
+    /// work either way.
+    #[serde(default)]
+    pub adopt_scheduled_runs: bool,
 }
 
 fn default_settle_pr_prefix() -> String {
@@ -545,6 +556,7 @@ mod tests {
             after: Vec::new(),
             max_wait: None,
             settle_pr_prefix: default_settle_pr_prefix(),
+            adopt_scheduled_runs: false,
         }
     }
 

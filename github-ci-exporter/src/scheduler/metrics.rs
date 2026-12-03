@@ -297,6 +297,7 @@ mod tests {
             attempt: 2,
             since: now,
             observed: false,
+            poll_failing_since: None,
         };
         let snapshot = Snapshot {
             mode: "live",
