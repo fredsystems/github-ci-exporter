@@ -152,8 +152,9 @@ async fn main() -> anyhow::Result<()> {
 /// They do not get a budget of their own, though: GitHub's REST allowance is
 /// per user, so every token belonging to one account -- these, the
 /// collector's, and the operator's own `gh` -- draws on the same 5000/hour.
-/// Each client tracks that shared figure from response headers, which is
-/// what makes the reserve hold regardless of which of them spent it.
+/// Each client tracks that shared figure from its own response headers, so
+/// the reserve is best-effort: a client only learns what the others spent at
+/// its next request.
 fn start_scheduler(
     config: &Config,
     publisher: &Publisher,

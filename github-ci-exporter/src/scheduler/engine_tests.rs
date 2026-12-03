@@ -2306,3 +2306,125 @@ async fn a_finished_siblings_run_is_never_claimed_by_another_dispatch() {
     );
     assert_ne!(manual.last_run_id, Some(autos_run));
 }
+
+// ---------------------------------------------------------------------------
+// Fourth review round.
+// ---------------------------------------------------------------------------
+
+/// Two jobs for one owner with a cap of one: `blocker` holds the slot.
+fn capped(mut waiting: JobConfig) -> SchedulerConfig {
+    let mut config = config(
+        Mode::Live,
+        vec![job("blocker", &["fredsystems/a"], "0 4 * * *"), {
+            waiting.repos = vec!["fredsystems/b".to_owned()];
+            waiting
+        }],
+    );
+    config.max_in_flight_per_owner = 1;
+    config
+}
+
+#[tokio::test]
+async fn an_occurrence_still_waiting_when_a_newer_one_comes_due_is_superseded() {
+    let fake = Arc::new(Fake::default());
+    let mut engine = build(
+        capped(job("hourly", &[], "0 * * * *")),
+        &fake,
+        Store::in_memory(),
+    );
+    step(&mut engine, &fake, at("2026-12-06T03:59:00Z")).await;
+    // blocker takes the only slot at 04:00 and keeps it.
+    step(&mut engine, &fake, at("2026-12-06T04:00:00Z")).await;
+    fake.set_status(fake.last_run_id(), RunStatus::InProgress);
+    step(&mut engine, &fake, at("2026-12-06T05:00:00Z")).await;
+    step(&mut engine, &fake, at("2026-12-06T06:00:00Z")).await;
+    let hourly = state(&engine, "hourly", "fredsystems/b");
+    assert_eq!(
+        hourly.last_outcome,
+        Some(Outcome::Missed),
+        "05:00 is superseded"
+    );
+    assert_eq!(
+        hourly.current.as_ref().map(|c| c.due),
+        Some(at("2026-12-06T06:00:00Z")),
+        "06:00 is the one that runs"
+    );
+    assert_eq!(fake.dispatched_repos(), ["fredsystems/a"]);
+}
+
+#[tokio::test]
+async fn a_dispatched_occurrence_is_not_superseded() {
+    let (mut engine, fake) = engine(
+        Mode::Live,
+        vec![job("hourly", &["fredsystems/nixos"], "0 * * * *")],
+    );
+    step(&mut engine, &fake, at("2026-12-06T04:59:00Z")).await;
+    step(&mut engine, &fake, at("2026-12-06T05:00:00Z")).await;
+    fake.set_status(fake.last_run_id(), RunStatus::InProgress);
+    step(&mut engine, &fake, at("2026-12-06T06:00:00Z")).await;
+    let current = state(&engine, "hourly", "fredsystems/nixos")
+        .current
+        .clone()
+        .expect("still running");
+    assert_eq!(current.due, at("2026-12-06T05:00:00Z"));
+    assert_eq!(fake.dispatch_count(), 1);
+}
+
+#[tokio::test]
+async fn a_cancel_deadline_runs_from_the_cancel_not_the_ticks_start() {
+    let (mut engine, fake) = dispatched_one(Mode::Live).await;
+    fake.with(|s| s.cancel = CancelBehaviour::Ignored);
+    // The pass began at 05:46 but reached the cancel at 06:32.
+    fake.set_now(at("2026-12-06T06:32:00Z"));
+    engine
+        .refresh_tasks(at("2026-12-06T05:46:00Z"), Some(&[]))
+        .await;
+    engine.tick(at("2026-12-06T05:46:00Z")).await;
+    step(&mut engine, &fake, at("2026-12-06T06:33:00Z")).await;
+    assert!(
+        state(&engine, "weekly", "fredsystems/nixos")
+            .current
+            .is_some(),
+        "the cancel has had a minute, not 47"
+    );
+}
+
+#[tokio::test]
+async fn a_saved_but_unsent_cancel_is_sent_before_it_can_be_given_up() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("scheduler.json");
+    let jobs = vec![job("weekly", &["fredsystems/nixos"], "0 5 * * 0")];
+    let fake = Arc::new(Fake::default());
+    let mut first = build(config(Mode::Live, jobs.clone()), &fake, Store::load(&path));
+    step(&mut first, &fake, at(BEFORE)).await;
+    step(&mut first, &fake, at(DUE)).await;
+    let run = fake.last_run_id();
+    drop(first);
+
+    // Simulate a crash between saving the cancel intent and sending it.
+    let mut store = Store::load(&path);
+    let current = store
+        .tasks
+        .get_mut(&TaskKey::new("weekly", "fredsystems/nixos"))
+        .and_then(|s| s.current.as_mut())
+        .expect("in progress");
+    current.phase = Phase::Cancelling {
+        run_id: run,
+        refused: false,
+        since: Some(at("2026-12-06T05:46:00Z")),
+        sent: false,
+    };
+    store.save().expect("save");
+
+    // Back hours later: the run is still queued.
+    fake.with(|s| s.cancel = CancelBehaviour::Ignored);
+    let mut second = build(config(Mode::Live, jobs), &fake, Store::load(&path));
+    step(&mut second, &fake, at("2026-12-06T09:00:00Z")).await;
+    assert_eq!(fake.with(|s| s.cancels.clone()), [run], "sent first");
+    assert!(
+        state(&second, "weekly", "fredsystems/nixos")
+            .current
+            .is_some(),
+        "and given its own deadline"
+    );
+}

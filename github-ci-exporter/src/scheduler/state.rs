@@ -195,12 +195,19 @@ pub enum Phase {
     /// Bounded by `since`: a run that is still queued `queued_timeout` after
     /// the cancel -- refused, or accepted and ignored -- ends the occurrence as
     /// given up rather than holding its slot forever.
+    ///
+    /// `sent` is false between the intent being saved and the request
+    /// going out. A phase restored with it false may never have been sent,
+    /// so it is sent (cancelling is idempotent) before the deadline can end
+    /// the occurrence.
     Cancelling {
         run_id: u64,
         #[serde(default)]
         refused: bool,
         #[serde(default)]
         since: Option<Timestamp>,
+        #[serde(default)]
+        sent: bool,
     },
     /// A re-run of failed jobs was requested without a clear answer. The run
     /// is polled for `next_attempt`; nothing else is written until that

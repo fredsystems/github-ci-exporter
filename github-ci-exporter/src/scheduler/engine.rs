@@ -478,8 +478,30 @@ impl<A: SchedulerApi> Engine<A> {
                 state.handled_through = Some(latest);
                 continue;
             };
-            if latest <= handled || state.current.is_some() {
+            if latest <= handled {
                 continue;
+            }
+            if let Some(current) = &state.current {
+                // An occurrence never dispatched -- still waiting on its
+                // dependencies or for a slot -- is superseded by a newer one:
+                // it would only run the same work late, and then the newer
+                // one would run it again. One already dispatched is left to
+                // finish, and the newer one is considered after it.
+                let superseded =
+                    !current.manual && current.attempts == 0 && current.phase == Phase::Waiting;
+                if !superseded {
+                    continue;
+                }
+                warn!(
+                    job = key.job,
+                    repo = key.repo,
+                    due = %current.due,
+                    newer = %latest,
+                    "occurrence never started before a newer one came due; superseding it"
+                );
+                state.current = None;
+                state.last_outcome = Some(Outcome::Missed);
+                state.last_finished_at = Some(now);
             }
 
             state.handled_through = Some(latest);
@@ -554,9 +576,15 @@ impl<A: SchedulerApi> Engine<A> {
                     run_id,
                     refused,
                     since,
+                    sent,
                 } => {
-                    self.cancelling(&key, &target.repo, (run_id, refused, since), now)
-                        .await;
+                    let cancel = PendingCancel {
+                        run_id,
+                        refused,
+                        since,
+                        sent,
+                    };
+                    self.cancelling(&key, &target.repo, cancel, now).await;
                 }
                 Phase::ConfirmingRerun {
                     run_id,
@@ -666,7 +694,7 @@ impl<A: SchedulerApi> Engine<A> {
                         run_id = run.run_id,
                         "run stuck in queue; cancelling"
                     );
-                    self.request_cancel(key, repo, run.run_id, now).await;
+                    self.request_cancel(key, repo, run.run_id).await;
                 }
             }
             RunStatus::Waiting | RunStatus::InProgress => {}
@@ -674,17 +702,20 @@ impl<A: SchedulerApi> Engine<A> {
         }
     }
 
-    async fn request_cancel(&mut self, key: &TaskKey, repo: &str, run_id: u64, now: Timestamp) {
+    async fn request_cancel(&mut self, key: &TaskKey, repo: &str, run_id: u64) {
         // Intent first, as for every other write: a crash after GitHub
         // accepts the cancel restarts in Cancelling, not Tracking, so the
         // cancel is not sent a second time and its deadline still applies.
         let saved = self.store.tasks.get(key).cloned();
+        // The deadline runs from the cancel itself, not the tick's start.
+        let started = self.clock.now();
         self.set_phase(
             key,
             Phase::Cancelling {
                 run_id,
                 refused: false,
-                since: Some(now),
+                since: Some(started),
+                sent: false,
             },
         );
         if !self.persist() {
@@ -692,13 +723,13 @@ impl<A: SchedulerApi> Engine<A> {
             return;
         }
         match self.send_cancel(repo, run_id).await {
-            CancelSent::Sent => {}
-            CancelSent::Refused => self.set_phase(
+            outcome @ (CancelSent::Sent | CancelSent::Refused) => self.set_phase(
                 key,
                 Phase::Cancelling {
                     run_id,
-                    refused: true,
-                    since: Some(now),
+                    refused: outcome == CancelSent::Refused,
+                    since: Some(started),
+                    sent: true,
                 },
             ),
             // Never left the process: still just a queued run, eligible for
@@ -746,14 +777,22 @@ impl<A: SchedulerApi> Engine<A> {
     /// Holds the slot of a run asked to cancel until GitHub reports it
     /// stopped. Only a confirmed cancellation leads to a replacement; a run
     /// that started meanwhile is followed, and one that finished is judged.
-    /// A definitively refused cancel is not sent again, only polled.
+    /// A definitively refused cancel is not sent again, only polled; one whose
+    /// intent was saved but which may never have gone out is sent before its
+    /// deadline can end the occurrence.
     async fn cancelling(
         &mut self,
         key: &TaskKey,
         repo: &str,
-        (run_id, refused, since): (u64, bool, Option<Timestamp>),
+        cancel: PendingCancel,
         now: Timestamp,
     ) {
+        let PendingCancel {
+            run_id,
+            refused,
+            since,
+            sent,
+        } = cancel;
         // A phase restored without a start (an older state file) starts its
         // clock now.
         let Some(since) = since else {
@@ -763,6 +802,7 @@ impl<A: SchedulerApi> Engine<A> {
                     run_id,
                     refused,
                     since: Some(now),
+                    sent,
                 },
             );
             return;
@@ -779,6 +819,23 @@ impl<A: SchedulerApi> Engine<A> {
                         repo, run_id, "run started before the cancel took; following it"
                     );
                     self.start_tracking(key, run_id, info.run_attempt, false);
+                }
+                RunStatus::Queued if !sent && !refused && self.may_write(key) => {
+                    // Saved, possibly never sent: send it now, and start its
+                    // deadline from this send.
+                    let outcome = self.send_cancel(repo, run_id).await;
+                    if outcome != CancelSent::NotSent {
+                        self.set_phase(
+                            key,
+                            Phase::Cancelling {
+                                run_id,
+                                refused: outcome == CancelSent::Refused,
+                                since: Some(self.clock.now()),
+                                sent: true,
+                            },
+                        );
+                        self.persist();
+                    }
                 }
                 RunStatus::Queued
                     if now.duration_since(since).unsigned_abs() > self.config.queued_timeout =>
@@ -803,6 +860,7 @@ impl<A: SchedulerApi> Engine<A> {
                                 run_id,
                                 refused: true,
                                 since: Some(since),
+                                sent: true,
                             },
                         );
                         self.persist();
@@ -1473,10 +1531,19 @@ impl<A: SchedulerApi> Engine<A> {
         // before the due time is its late firing of an earlier tick, which
         // crediting here would silently drop this one.
         let since = due;
+        // And before the next occurrence: a run from then is the next
+        // occurrence's, which supersedes this one if it is still waiting.
+        let until = self
+            .tasks
+            .get(key)
+            .and_then(|task| self.schedules.get(task.job))
+            .and_then(|schedule| schedule.next_after(due))
+            .unwrap_or(Timestamp::MAX);
         runs.iter().find(|run| {
             run.status != RunStatus::Completed
                 && run.event == "schedule"
                 && run.created_at >= since
+                && run.created_at < until
                 && run.head_branch.as_deref() == Some(git_ref)
                 && !followed.contains(&run.id)
         })
@@ -1710,6 +1777,15 @@ struct Target {
     repo: String,
     workflow: String,
     git_ref: Option<String>,
+}
+
+/// A cancel in progress, as stored in [`Phase::Cancelling`].
+#[derive(Debug, Clone, Copy)]
+struct PendingCancel {
+    run_id: u64,
+    refused: bool,
+    since: Option<Timestamp>,
+    sent: bool,
 }
 
 /// What came of a cancel request.
