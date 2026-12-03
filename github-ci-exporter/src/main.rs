@@ -94,14 +94,13 @@ async fn main() -> anyhow::Result<()> {
         let publisher = publisher.clone();
         let shutdown = shutdown.clone();
         async move {
-            let result = server::serve(listen, publisher, scheduler, async move {
+            // A server that fails to bind, dies, or panics must take the
+            // process down with it, not leave an exporter nobody can scrape.
+            let _stop_everything = trigger.on_drop();
+            server::serve(listen, publisher, scheduler, async move {
                 shutdown.requested().await;
             })
-            .await;
-            // A server that failed to bind or died must take the process
-            // down with it, not leave an exporter nobody can scrape.
-            trigger.trigger();
-            result
+            .await
         }
     });
 

@@ -30,6 +30,23 @@ impl ShutdownTrigger {
     pub fn trigger(&self) {
         self.0.send_replace(true);
     }
+
+    /// A guard that requests shutdown when dropped, so a task holding it
+    /// takes the process down however it ends -- returning or unwinding.
+    #[must_use = "the guard requests shutdown as soon as it is dropped"]
+    pub const fn on_drop(self) -> TriggerOnDrop {
+        TriggerOnDrop(self)
+    }
+}
+
+/// Requests shutdown when dropped. See [`ShutdownTrigger::on_drop`].
+#[derive(Debug)]
+pub struct TriggerOnDrop(ShutdownTrigger);
+
+impl Drop for TriggerOnDrop {
+    fn drop(&mut self) {
+        self.0.trigger();
+    }
 }
 
 /// Observes a shutdown request.
@@ -234,6 +251,34 @@ mod tests {
                 .is_err(),
             "losing the signal handler must not stop the exporter"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_holding_the_guard_requests_shutdown_even_when_it_panics() {
+        let (trigger, shutdown) = channel();
+        let task = tokio::spawn(async move {
+            let _guard = trigger.on_drop();
+            panic!("the server fell over");
+        });
+        assert!(task.await.is_err(), "the task should have panicked");
+        tokio::time::timeout(Duration::from_secs(1), shutdown.requested())
+            .await
+            .expect("a panicking task must still bring the rest of the process down");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_guard_does_not_request_shutdown_while_held() {
+        let (trigger, shutdown) = channel();
+        let guard = trigger.on_drop();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3600), shutdown.requested())
+                .await
+                .is_err()
+        );
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(1), shutdown.requested())
+            .await
+            .expect("dropping the guard requests shutdown");
     }
 
     #[tokio::test(start_paused = true)]
