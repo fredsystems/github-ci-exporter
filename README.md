@@ -643,7 +643,9 @@ What it does beyond firing on time:
   it comes back, if it is still the task's latest occurrence and younger than
   `catch_up` (6h). Older ones are recorded as `missed`. A task seen for the
   first time is baselined to its latest occurrence, so deploying never fires
-  everything at once.
+  everything at once. An occurrence still waiting -- for a slot or for its
+  dependencies -- when a newer one comes due is superseded by it and recorded
+  as `missed`, so the same work never runs twice in a row.
 - **Ordering.** A job with `after` waits until every upstream task has finished
   its run *and* has no open pull request on `settle_pr_prefix` (`update-`)
   updated since it started -- so a downstream flake update sees the upstream's
@@ -714,8 +716,10 @@ again.
 
 The tokens do not bring extra API budget: GitHub's REST allowance is per
 user, so these, the collector's token, and anything else of the same
-account share one 5000/hour. Every client reads the shared figure from
-response headers, so the reserve holds whichever of them spends it.
+account share one 5000/hour. Every client reads the shared figure from its
+own responses, so the reserve is best-effort: each client only learns what
+the others, or other tools, have spent the next time it makes a request of
+its own, and can admit a request against a figure that is already stale.
 
 ## Configuration
 
