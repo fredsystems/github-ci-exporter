@@ -41,6 +41,9 @@ pub enum ClientError {
         status: StatusCode,
         url: String,
         body: String,
+        /// GitHub said this was throttling, through its headers -- see
+        /// [`is_throttled`]. The body's wording is not relied on.
+        throttled: bool,
     },
     #[error("authentication failed ({status}); check the token and its scopes")]
     Unauthorized { status: StatusCode },
@@ -93,6 +96,23 @@ impl RateLimit {
             return true;
         }
         self.remaining >= needed.saturating_add(reserve)
+    }
+
+    /// As [`Self::can_afford`], but a bucket whose reset time has passed is
+    /// always affordable.
+    ///
+    /// The snapshot is only ever refreshed by a response's headers. Once it
+    /// drops below the reserve, refusing every request means no response ever
+    /// arrives to refresh it -- so without this, a drained bucket stays
+    /// "drained" forever after GitHub has refilled it, and every cycle (and
+    /// every scheduler dispatch) is skipped until the process restarts. A
+    /// `reset_at` of 0 means the header was absent, which is not a reset.
+    #[must_use]
+    pub const fn can_afford_at(&self, needed: u64, reserve: u64, now: i64) -> bool {
+        if self.reset_at > 0 && now >= self.reset_at {
+            return true;
+        }
+        self.can_afford(needed, reserve)
     }
 
     /// Seconds until this bucket resets, relative to `now`.
@@ -416,7 +436,11 @@ impl Client {
     /// respecting the configured reserve.
     #[must_use]
     pub fn can_afford(&self, resource: RateLimitResource, needed: u64) -> bool {
-        self.rate_limit(resource).can_afford(needed, self.reserve)
+        self.rate_limit(resource).can_afford_at(
+            needed,
+            self.reserve,
+            jiff::Timestamp::now().as_second(),
+        )
     }
 
     /// Records that a planned request was abandoned due to budget pressure.
@@ -675,6 +699,7 @@ impl Client {
                     status,
                     url: url.clone(),
                     body: "304 returned for an unconditional request".to_owned(),
+                    throttled: false,
                 });
             }
 
@@ -869,6 +894,49 @@ impl Client {
         }
     }
 
+    /// Issues one POST against the REST API and hands back the raw status and
+    /// body, unclassified.
+    ///
+    /// Deliberately **not** retried, unlike every GET here. The callers are
+    /// non-idempotent writes -- a workflow dispatch, a re-run, a cancel -- and
+    /// a `5xx` or a dropped connection does not mean the write did not land:
+    /// GitHub can create the run and still fail the response. Replaying it
+    /// blindly is how one scheduled occurrence becomes two runs. The caller
+    /// owns the decision, because only it knows how to check whether the first
+    /// attempt took effect.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Transport`] if no response arrived at all,
+    /// [`ClientError::Unauthorized`] on a `401`, or
+    /// [`ClientError::RateLimited`] if the budget is below the reserve. Every
+    /// other status, success or not, is returned as a [`PostResponse`].
+    pub async fn post_json(
+        &self,
+        path: &str,
+        payload: &serde_json::Value,
+    ) -> Result<PostResponse, ClientError> {
+        let url = format!("{}{}", self.api_url, path);
+        self.check_budget(RateLimitResource::Core)?;
+
+        let response = self.http.post(&url).json(payload).send().await?;
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        let status = response.status();
+        self.record_rate_limit(response.headers(), RateLimitResource::Core);
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(ClientError::Unauthorized { status });
+        }
+        // A body that cannot be read is a transport failure, not an empty
+        // body: a rate-limit 403 read as empty would look like a refusal, and
+        // a refused dispatch is not retried.
+        let throttled = is_throttled(status, response.headers());
+        let body = response.text().await?;
+        Ok(PostResponse {
+            status,
+            body,
+            throttled,
+        })
+    }
+
     /// Decides whether a response warrants a retry, and after how long.
     fn classify_retry(status: StatusCode, headers: &HeaderMap, attempt: u32) -> Option<Duration> {
         if attempt >= MAX_RETRIES {
@@ -905,13 +973,41 @@ impl Client {
         if status.is_success() {
             return Ok(response.text().await?);
         }
+        let throttled = is_throttled(status, response.headers());
         let body = response.text().await.unwrap_or_default();
         Err(ClientError::Status {
             status,
             url: url.to_owned(),
             body: body.chars().take(300).collect(),
+            throttled,
         })
     }
+}
+
+/// The unclassified result of [`Client::post_json`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostResponse {
+    pub status: StatusCode,
+    pub body: String,
+    /// See [`is_throttled`].
+    pub throttled: bool,
+}
+
+/// Whether a response is GitHub throttling the request, judged by its
+/// status and headers rather than its message text.
+///
+/// A `429` always is. A `403` is when it carries `Retry-After` (secondary
+/// rate limits) or reports an exhausted primary budget
+/// (`x-ratelimit-remaining: 0`); any other `403` is a permissions refusal.
+#[must_use]
+pub fn is_throttled(status: StatusCode, headers: &HeaderMap) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS
+        || (status == StatusCode::FORBIDDEN
+            && (headers.contains_key("retry-after")
+                || headers
+                    .get("x-ratelimit-remaining")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.trim() == "0")))
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1394,6 +1490,67 @@ mod tests {
     }
 
     #[test]
+    fn a_drained_bucket_is_affordable_again_once_its_reset_has_passed() {
+        let drained = RateLimit {
+            limit: 5000,
+            remaining: 10,
+            used: 4990,
+            reset_at: 1_000,
+        };
+        assert!(
+            !drained.can_afford_at(1, 250, 999),
+            "still drained before the reset"
+        );
+        assert!(
+            drained.can_afford_at(1, 250, 1_000),
+            "after the reset a request must go out to refresh the snapshot"
+        );
+
+        let no_reset_header = RateLimit {
+            reset_at: 0,
+            ..drained
+        };
+        assert!(
+            !no_reset_header.can_afford_at(1, 250, 5_000),
+            "a missing reset header is not a reset"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_recovers_from_a_drained_bucket_after_the_reset() {
+        // Regression: the guard refused every request once below the reserve,
+        // so no response ever refreshed the snapshot and the client stayed
+        // blocked after GitHub had refilled the bucket.
+        let server = MockServer::start().await;
+        let past_reset = (jiff::Timestamp::now().as_second() - 10).to_string();
+        Mock::given(method("GET"))
+            .and(path("/drain"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-ratelimit-limit", "5000")
+                    .insert_header("x-ratelimit-remaining", "5")
+                    .insert_header("x-ratelimit-reset", past_reset.as_str())
+                    .set_body_json(json!({})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/after"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": 1})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = client_for(&server);
+        let _: (serde_json::Value, _) = client.get_cached("/drain", identity).await.expect("ok");
+        let (value, _): (serde_json::Value, _) = client
+            .get_cached("/after", identity)
+            .await
+            .expect("a past reset must let the request through");
+        assert_eq!(value["ok"], json!(1));
+    }
+
+    #[test]
     fn reset_in_never_goes_negative() {
         let limit = RateLimit {
             limit: 5000,
@@ -1562,6 +1719,63 @@ mod tests {
             .await
             .expect("retry should recover");
         assert_eq!(value["ok"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn post_json_sends_the_body_and_returns_the_raw_status() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/dispatch"))
+            .and(wiremock::matchers::body_json(json!({"ref": "main"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"workflow_run_id": 7})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = client_for(&server);
+        let response = client
+            .post_json("/dispatch", &json!({"ref": "main"}))
+            .await
+            .expect("a 200 is a response, not an error");
+        assert_eq!(response.status, StatusCode::OK);
+        assert!(response.body.contains("workflow_run_id"));
+    }
+
+    #[tokio::test]
+    async fn post_json_never_retries_a_server_error() {
+        // A 5xx on a dispatch does not mean the run was not created. Retrying
+        // here would turn one scheduled occurrence into two runs, so the POST
+        // goes out exactly once and the 500 is handed back to the caller.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/dispatch"))
+            .respond_with(ResponseTemplate::new(502))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = client_for(&server);
+        let response = client
+            .post_json("/dispatch", &json!({}))
+            .await
+            .expect("a 502 is returned, not retried or raised");
+        assert_eq!(response.status, StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn post_json_surfaces_unauthorized_as_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/dispatch"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+
+        let client = client_for(&server);
+        assert!(matches!(
+            client.post_json("/dispatch", &json!({})).await,
+            Err(ClientError::Unauthorized { .. })
+        ));
     }
 
     #[test]

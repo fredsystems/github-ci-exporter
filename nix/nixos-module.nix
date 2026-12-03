@@ -31,7 +31,138 @@ let
   }
   // lib.optionalAttrs (cfg.maxRepoAge != null) { max_repo_age = cfg.maxRepoAge; };
 
-  configFile = (pkgs.formats.toml { }).generate "github-ci-exporter.toml" settings;
+  # systemd places each LoadCredential at a fixed path under the unit's
+  # credentials directory. The TOML is a store path written before the unit
+  # starts, so it cannot use `%d`; the literal path is what `%d` expands to.
+  credentialPath = name: "/run/credentials/github-ci-exporter.service/${name}";
+  dispatchCredential = owner: "dispatch-${owner}";
+
+  sched = cfg.scheduler;
+
+  # Dispatch tokens only matter when the scheduler can dispatch. Left in the
+  # unit while it is off, a removed secret would make LoadCredential fail and
+  # take the read-only collector down with it.
+  dispatchTokens = lib.optionalAttrs (sched.mode != "off") sched.tokenFiles;
+
+  jobSettings =
+    job:
+    {
+      inherit (job)
+        name
+        repos
+        exclude
+        workflow
+        cron
+        inputs
+        after
+        ;
+      settle_pr_prefix = job.settlePrPrefix;
+      adopt_scheduled_runs = job.adoptScheduledRuns;
+    }
+    // lib.optionalAttrs (job.ref != null) { inherit (job) ref; }
+    // lib.optionalAttrs (job.maxWait != null) { max_wait = job.maxWait; };
+
+  schedulerSettings = {
+    inherit (sched) mode tick;
+    token_files = lib.mapAttrs (owner: _: credentialPath (dispatchCredential owner)) dispatchTokens;
+    max_in_flight_per_owner = sched.maxInFlightPerOwner;
+    max_attempts = sched.maxAttempts;
+    retry_backoff = sched.retryBackoff;
+    queued_timeout = sched.queuedTimeout;
+    catch_up = sched.catchUp;
+    max_wait = sched.maxWait;
+    jobs = map jobSettings sched.jobs;
+  };
+
+  configFile = (pkgs.formats.toml { }).generate "github-ci-exporter.toml" (
+    settings // { scheduler = schedulerSettings; }
+  );
+
+  jobModule = {
+    options = {
+      name = mkOption {
+        type = types.str;
+        description = "Unique job name; what `after` refers to.";
+      };
+      repos = mkOption {
+        type = types.listOf types.str;
+        example = [
+          "fredsystems/nixos"
+          "sdr-enthusiasts/*"
+        ];
+        description = ''
+          `owner/name`, or `owner/*` for every unarchived repository of that
+          owner whose default branch has the workflow file. An `owner/*`
+          entry skips any repository another job names explicitly for the
+          same workflow, and the owner must be listed in `orgs`.
+        '';
+      };
+      exclude = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "`owner/name` entries removed from an `owner/*` expansion.";
+      };
+      workflow = mkOption {
+        type = types.str;
+        example = "update-flakes.yaml";
+        description = "The workflow file name under `.github/workflows/`.";
+      };
+      cron = mkOption {
+        type = types.str;
+        example = "0 12 L * *";
+        description = ''
+          5-field cron, in UTC. `L` in the day-of-month field means the last
+          day of the month, which GitHub's own `schedule:` does not support.
+        '';
+      };
+      inputs = mkOption {
+        type = types.attrsOf types.str;
+        default = { };
+        example = {
+          target = "auto";
+        };
+        description = "`workflow_dispatch` inputs, sent as strings.";
+      };
+      ref = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Branch or tag to run against. Null for the default branch.";
+      };
+      after = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = ''
+          Jobs that must have finished -- and whose update pull requests must
+          have merged -- before this one starts.
+        '';
+      };
+      maxWait = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "How long to wait on `after` before starting anyway. Null uses `scheduler.maxWait`.";
+      };
+      settlePrPrefix = mkOption {
+        type = types.str;
+        default = "update-";
+        description = ''
+          Open pull requests on a head branch with this prefix, updated since
+          this job last started, hold back the jobs that run `after` it. Empty
+          disables the check.
+        '';
+      };
+      adoptScheduledRuns = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Whether GitHub's own scheduled run of the workflow may stand in for a
+          dispatch while the file still has its `schedule:` block. Off by
+          default: a scheduled run gets no `inputs` context, and a workflow can
+          branch on `github.event_name` or `github.event.schedule`, so the two
+          are only equivalent when the workflow says so.
+        '';
+      };
+    };
+  };
 in
 {
   options.services.github-ci-exporter = {
@@ -229,6 +360,92 @@ in
       default = false;
       description = "Open the exporter's listen port in the firewall.";
     };
+
+    scheduler = {
+      mode = mkOption {
+        type = types.enum [
+          "off"
+          "dry-run"
+          "live"
+        ];
+        default = "off";
+        description = ''
+          `dry-run` makes every scheduling decision and publishes it, but
+          dispatches nothing -- it watches the run GitHub's own `schedule:`
+          produces instead, so the two can be compared. A manual fire
+          (`POST /scheduler/fire/<job>/<owner>/<repo>`) still dispatches for
+          real. `live` dispatches.
+        '';
+      };
+
+      tokenFiles = mkOption {
+        type = types.attrsOf types.path;
+        default = { };
+        example = lib.literalExpression ''
+          {
+            fredsystems = config.sops.secrets."github/dispatch_fredsystems".path;
+            sdr-enthusiasts = config.sops.secrets."github/dispatch_sdre".path;
+          }
+        '';
+        description = ''
+          A token per repository owner the scheduler dispatches in. A
+          fine-grained PAT scoped to that owner with Actions read and write,
+          Contents read, Pull requests read, and Metadata read is sufficient.
+          Each is delivered through `LoadCredential`, like `tokenFile`.
+        '';
+      };
+
+      maxInFlightPerOwner = mkOption {
+        type = types.ints.positive;
+        default = 5;
+        description = "Dispatched runs allowed in flight at once, per owner.";
+      };
+
+      maxAttempts = mkOption {
+        type = types.ints.positive;
+        default = 3;
+        description = "Attempts per occurrence for failures that are GitHub's, the first included.";
+      };
+
+      retryBackoff = mkOption {
+        type = types.str;
+        default = "5m";
+        description = "Delay before attempt n+1 is n times this.";
+      };
+
+      queuedTimeout = mkOption {
+        type = types.str;
+        default = "45m";
+        description = "A dispatched run still queued after this is cancelled and redispatched.";
+      };
+
+      catchUp = mkOption {
+        type = types.str;
+        default = "6h";
+        description = ''
+          How late a missed occurrence may still be fired, capped per job at
+          its own interval. Older ones are recorded as missed.
+        '';
+      };
+
+      maxWait = mkOption {
+        type = types.str;
+        default = "6h";
+        description = "Default for each job's `maxWait`.";
+      };
+
+      tick = mkOption {
+        type = types.str;
+        default = "1m";
+        description = "How often the scheduler wakes, and polls in-flight runs.";
+      };
+
+      jobs = mkOption {
+        type = types.listOf (types.submodule jobModule);
+        default = [ ];
+        description = "The scheduled jobs.";
+      };
+    };
   };
 
   config = mkIf cfg.enable {
@@ -254,7 +471,10 @@ in
         StateDirectory = "github-ci-exporter";
         # The token is read via LoadCredential rather than a bind mount so it
         # works with DynamicUser, which has no stable uid to chown to.
-        LoadCredential = [ "token:${cfg.tokenFile}" ];
+        LoadCredential = [
+          "token:${cfg.tokenFile}"
+        ]
+        ++ lib.mapAttrsToList (owner: path: "${dispatchCredential owner}:${path}") dispatchTokens;
 
         # Hardening. The exporter makes outbound HTTPS calls and writes only
         # its own state directory.

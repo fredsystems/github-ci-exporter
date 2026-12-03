@@ -628,6 +628,10 @@ struct Published {
     /// to nothing) until the first call to
     /// [`Publisher::publish_with_channels`].
     channel_registry: Registry,
+    /// The `github_scheduler_*` registry, replaced wholesale by the
+    /// scheduler after every tick -- see [`Publisher::publish_scheduler`].
+    /// Empty, and so encoding to nothing, while the scheduler is off.
+    scheduler_registry: Registry,
     repo_index: Arc<RepoIndex>,
 }
 
@@ -644,6 +648,7 @@ impl Publisher {
             metrics: Arc::new(metrics),
             registry,
             channel_registry: Registry::default(),
+            scheduler_registry: Registry::default(),
             repo_index: Arc::new(RepoIndex::default()),
         })))
     }
@@ -660,6 +665,7 @@ impl Publisher {
             metrics: Arc::new(metrics),
             registry,
             channel_registry,
+            scheduler_registry: Registry::default(),
             repo_index: Arc::new(RepoIndex::default()),
         })))
     }
@@ -720,6 +726,18 @@ impl Publisher {
         }
     }
 
+    /// Replaces the served `github_scheduler_*` registry.
+    ///
+    /// Independent of [`Self::publish`]: the scheduler ticks on its own
+    /// cadence and must not wait for, or be held back by, a collection cycle.
+    /// The swap is still atomic within its own registry, so a scrape sees one
+    /// tick or the next, never a mixture.
+    pub fn publish_scheduler(&self, registry: Registry) {
+        if let Ok(mut published) = self.0.lock() {
+            published.scheduler_registry = registry;
+        }
+    }
+
     /// Replaces the served repository index.
     ///
     /// Separate from [`Publisher::publish`] because the index depends only on
@@ -752,9 +770,9 @@ impl Publisher {
         )
     }
 
-    /// Renders both served registries -- `github`-prefixed, then the
-    /// unprefixed `nixos_channel_*` one -- as a single Prometheus text
-    /// exposition, with one `# EOF` marker at the end.
+    /// Renders every served registry -- `github`-prefixed, the unprefixed
+    /// `nixos_channel_*` one, then `github_scheduler_*` -- as a single
+    /// Prometheus text exposition, with one `# EOF` marker at the end.
     ///
     /// `prometheus-client` has no API for encoding two registries under one
     /// prefix scheme in a single call -- a registry only ever gets *one*
@@ -771,6 +789,8 @@ impl Publisher {
             let _: Result<(), std::fmt::Error> = encode_registry(&mut buffer, &published.registry);
             let _: Result<(), std::fmt::Error> =
                 encode_registry(&mut buffer, &published.channel_registry);
+            let _: Result<(), std::fmt::Error> =
+                encode_registry(&mut buffer, &published.scheduler_registry);
             let _: Result<(), std::fmt::Error> = encode_eof(&mut buffer);
         }
         buffer

@@ -287,6 +287,31 @@ Every metric above lives in the exporter's own `github_`-prefixed registry.
 the same response -- see "NixOS channel status" under "Flake input tracking"
 below.
 
+With the scheduler on, a third registry is served alongside. Every per-task
+series is labelled `scheduler_job`, `org`, `repo`, `workflow` (not `job`,
+which Prometheus reserves for the scrape target); those marked "+ `value`"
+are `1` for the current value of that label.
+
+| Metric                                            | Labels       | Meaning                                                     |
+| ------------------------------------------------- | ------------ | ----------------------------------------------------------- |
+| `github_scheduler_mode`                           | `mode`       | `off`, `dry-run`, or `live`                                 |
+| `github_scheduler_last_tick_timestamp_seconds`    | --           | liveness of the scheduler loop                              |
+| `github_scheduler_in_flight`                      | `org`        | dispatched runs not yet finished                            |
+| `github_scheduler_max_in_flight_per_owner`        | --           | the configured cap                                          |
+| `github_scheduler_task_validation`                | task + value | `valid`, `pending`, or why it cannot be scheduled           |
+| `github_scheduler_github_schedule_present`        | task         | `1` while the file still has its own `schedule:`            |
+| `github_scheduler_next_due_timestamp_seconds`     | task         | next occurrence                                             |
+| `github_scheduler_current_due_timestamp_seconds`  | task         | due time of the occurrence in progress                      |
+| `github_scheduler_phase`                          | task + value | `waiting`, `backoff`, `locating`, `tracking`, `cancelling`, `confirming_rerun`, `observing` |
+| `github_scheduler_current_attempts`               | task         | attempts so far for the occurrence in progress              |
+| `github_scheduler_waiting_on_dependency`          | task         | `1` while held back by `after`                              |
+| `github_scheduler_last_start_timestamp_seconds`   | task         | last dispatch (or would-be dispatch, in dry run)            |
+| `github_scheduler_last_finish_timestamp_seconds`  | task         | when the last occurrence ended                              |
+| `github_scheduler_last_outcome`                   | task + value | `success`, `failure`, `cancelled`, `gave_up`, `rejected`, `missed`, `observed_github_run`, `observed_nothing`, `run_missing`, `unresolved` |
+| `github_scheduler_last_lateness_seconds`          | task         | start minus due time                                        |
+| `github_scheduler_last_attempts`                  | task         | attempts the last occurrence used                           |
+| `github_scheduler_github_lag_seconds`             | task         | dry run: how late GitHub's own run was created              |
+
 `author_kind` is `human` or `bot`. This is what allows a dashboard to show bot
 activity for visibility while alert rules select only `author_kind="human"`.
 
@@ -577,6 +602,125 @@ input by evaluating, never building, what it would change. That file is
 published as `github_flake_input_impact`; until the Action exists for a given
 repository, its absence (a 404) is normal and produces no impact series.
 
+## Workflow scheduler
+
+GitHub's `schedule:` trigger is best-effort, and in practice it is often hours
+late or never fires. On 2026-12-02 daily jobs across both organisations ran 16
+to 22 hours late, and an hourly one went 12 hours without a run. The exporter
+can therefore fire scheduled workflows itself, through `workflow_dispatch`, on
+a schedule it keeps. It is off by default.
+
+A job is a workflow, a 5-field cron in UTC, and the repositories it runs in:
+
+```toml
+[scheduler]
+mode = "dry-run"                 # off | dry-run | live
+max_in_flight_per_owner = 5
+
+[scheduler.token_files]
+fredsystems = "/run/credentials/.../dispatch-fredsystems"
+sdr-enthusiasts = "/run/credentials/.../dispatch-sdr-enthusiasts"
+
+[[scheduler.jobs]]
+name = "pre-commit-checks"
+repos = ["fredsystems/pre-commit-checks"]
+workflow = "update-flakes.yaml"
+cron = "0 12 L * *"              # L = last day of the month
+
+[[scheduler.jobs]]
+name = "sdr-enthusiasts-weekly"
+repos = ["sdr-enthusiasts/*"]    # every repository with the workflow file
+exclude = ["sdr-enthusiasts/docker-acarshub"]
+workflow = "update-flakes.yaml"
+cron = "0 5 * * 0"
+after = ["pre-commit-checks"]
+inputs = {}
+```
+
+What it does beyond firing on time:
+
+- **Catch-up.** An occurrence missed while the exporter was down is fired when
+  it comes back, if it is still the task's latest occurrence and younger than
+  `catch_up` (6h). Older ones are recorded as `missed`. A task seen for the
+  first time is baselined to its latest occurrence, so deploying never fires
+  everything at once. An occurrence still waiting -- for a slot or for its
+  dependencies -- when a newer one comes due is superseded by it and recorded
+  as `missed`, so the same work never runs twice in a row.
+- **Ordering.** A job with `after` waits until every upstream task has finished
+  its run *and* has no open pull request on `settle_pr_prefix` (`update-`)
+  updated since it started -- so a downstream flake update sees the upstream's
+  merged lock. A pull request closed without merging releases it too: that lock
+  is not going to move. It gives up waiting after `max_wait` (6h) and starts
+  anyway.
+- **Spreading.** At most `max_in_flight_per_owner` dispatched runs are
+  unfinished per owner. GitHub's limit is on concurrent jobs, so the throttle
+  is on concurrency, not on a time window.
+- **No duplicates.** A job with `adopt_scheduled_runs = true` lets GitHub's own
+  scheduled run, if one started on the job's ref at or after the due time,
+  stand in for its dispatch while the file still has its `schedule:` block.
+  It is off by default, because a scheduled run gets no `inputs` context and
+  a workflow can branch on its trigger, so the two are only equivalent where
+  the workflow says so; it never applies to a manual fire, or where two jobs
+  share the workflow in one repository. A dispatched run's inputs are not
+  visible, so one is never adopted. Only one dispatch per workflow and
+  repository is ever awaiting identification at a time, and a run another
+  task owns -- including one it just finished -- is never claimed. Every
+  write (dispatch, re-run, cancel) is preceded by a persisted record of its
+  intent, so a crash mid-request is reconciled on restart rather than
+  repeated. Dispatches go out with `return_run_details`; one that fails
+  ambiguously (a `5xx` may still have created the run) is resolved by looking
+  for a run that did not exist before it, and only a listing that succeeded
+  and found nothing justifies dispatching again.
+- **Retries for GitHub's failures only.** `startup_failure`, a run still queued
+  after `queued_timeout` (45m), or a job that failed without any of its own
+  steps failing (no runner, `Set up job`, a lost runner) is retried, up to
+  `max_attempts` (3) with a growing backoff. A failed job is re-run in place
+  with `rerun-failed-jobs`, keeping the matrix entries that passed. A run whose
+  own code failed is reported and not retried. A run stuck in the queue keeps
+  its slot after it is asked to cancel until GitHub confirms it stopped, and is
+  followed instead if it started meanwhile; one still queued `queued_timeout`
+  after the cancel ends as `gave_up`. A run held for deployment approval is
+  never treated as stuck.
+- **Bounded waiting.** An occurrence that cannot be resolved because GitHub
+  keeps failing to answer -- a run listing down for two hours -- ends as
+  `unresolved` rather than holding its slot forever. It is not redispatched,
+  since a run may exist.
+- **Staleness still works.** Once a workflow's `schedule:` block is removed,
+  the collector takes the scheduler's cron in its place, so
+  `github_workflow_expected_interval_seconds` and the staleness alert keep
+  covering it.
+
+`dry-run` makes every decision and publishes it, but dispatches nothing. In
+place of its own dispatch it watches for the run GitHub's `schedule:` produces
+and records how late it was (`github_scheduler_github_lag_seconds`), or that it
+never came (`observed_nothing`). That is the comparison to make before removing
+any `schedule:` block.
+
+Each task's state is on `/scheduler.json`, and in the `github_scheduler_*`
+metrics. A task can be fired by hand, which dispatches for real even in dry
+run and skips dependency and capacity checks:
+
+```bash
+curl -X POST localhost:9418/scheduler/fire/<job>/<owner>/<repo>
+```
+
+The fire endpoint carries no credential of its own, so it is only served when
+`listen` is a loopback address; on any other it answers `403`.
+
+The scheduler uses its own token per owner (`token_files`), because the
+exporter's token is meant to be read-only. A fine-grained PAT scoped to that
+owner, with Actions read and write, Contents read, Pull requests read, and
+Metadata read, is sufficient. State is persisted to `scheduler.json` in
+`state_dir`, so a restart resumes runs in flight rather than dispatching them
+again.
+
+The tokens do not bring extra API budget: GitHub's REST allowance is per
+user, so these, the collector's token, and anything else of the same
+account share one 5000/hour. Every client reads the shared figure from its
+own responses, so the reserve is best-effort: each client only learns what
+the others, or other tools, have spent the next time it makes a request of
+its own, and can admit a request against a figure that is already stale.
+
 ## Configuration
 
 TOML file, with `GHCI_`-prefixed environment overrides:
@@ -632,12 +776,29 @@ The flake exports a NixOS module:
     # releaseBranchRepos defaults to [ "nix-community/home-manager"
     # "catppuccin/nix" ].
     flakeRepos = [ "fredsystems/nixos" ];
+
+    # Optional: fire scheduled workflows (see "Workflow scheduler").
+    scheduler = {
+      mode = "dry-run";
+      tokenFiles.fredsystems = config.sops.secrets."github/dispatch_fredsystems".path;
+      jobs = [
+        {
+          name = "nixos-update-flakes";
+          repos = [ "fredsystems/nixos" ];
+          workflow = "update-flakes.yaml";
+          cron = "0 5 * * 0";
+          inputs.target = "auto";
+        }
+      ];
+    };
   };
 }
 ```
 
-The service runs as a `DynamicUser` with the token supplied through
-`LoadCredential`, and binds to loopback by default.
+The service runs as a `DynamicUser` with each token supplied through
+`LoadCredential`, and binds to loopback by default. The dispatch tokens are
+only loaded while `scheduler.mode` is not `off`, so turning the scheduler off
+and removing their secrets cannot stop the collector from starting.
 
 ## Development
 

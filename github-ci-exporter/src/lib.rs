@@ -24,4 +24,5 @@ pub mod flake;
 pub mod github;
 pub mod metrics;
 pub mod model;
+pub mod scheduler;
 pub mod server;
