@@ -565,6 +565,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn shutdown_abandons_task_validation_in_progress() {
+        let (metrics, registry) = Metrics::new();
+        let publisher = Publisher::new(metrics, registry);
+        let (trigger, shutdown) = crate::lifecycle::channel();
+        // Validation is a repository lookup per task, one after another; on
+        // a restart that is every task, and can run for most of a minute.
+        let (handle, task) = crate::scheduler::spawn(
+            scheduler_engine(Unreachable {
+                slow: std::time::Duration::from_secs(3600),
+            }),
+            publisher,
+            std::time::Duration::from_secs(60),
+            shutdown,
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(
+            handle.snapshot().is_none(),
+            "the first pass should still be validating"
+        );
+
+        trigger.trigger();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("read-only validation must not hold up shutdown")
+            .expect("the scheduler task panicked");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_fire_request_is_answered_even_when_every_pass_overruns_the_tick() {
         let (metrics, registry) = Metrics::new();
         let publisher = Publisher::new(metrics, registry);

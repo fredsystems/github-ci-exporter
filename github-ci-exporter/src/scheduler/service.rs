@@ -81,8 +81,9 @@ impl SchedulerHandle {
 /// Spawns the scheduler loop and returns the handle to it, and the task
 /// itself so shutdown can wait for it.
 ///
-/// The loop stops when `shutdown` is requested. A tick already in progress
-/// finishes first; none starts after.
+/// The loop stops when `shutdown` is requested. Task validation in progress
+/// is abandoned; a scheduling pass in progress finishes first, and none
+/// starts after.
 pub fn spawn<A: SchedulerApi + 'static>(
     engine: Engine<A>,
     publisher: Publisher,
@@ -147,7 +148,17 @@ async fn run<A: SchedulerApi>(
 
         let now = Timestamp::now();
         let index = indexed_repos(&publisher);
-        engine.refresh_tasks(now, index.as_deref()).await;
+        // Validation only reads from GitHub and keeps its results in memory,
+        // so it is dropped outright on shutdown. It is the slow part: every
+        // task after a restart, and every task again each hour.
+        tokio::select! {
+            biased;
+            () = shutdown.requested() => {
+                info!("workflow scheduler stopped during task validation");
+                return;
+            }
+            () = engine.refresh_tasks(now, index.as_deref()) => {}
+        }
         engine.tick(now).await;
 
         let current = Arc::new(engine.snapshot(now));
