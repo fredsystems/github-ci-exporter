@@ -57,6 +57,7 @@ let
         after
         ;
       settle_pr_prefix = job.settlePrPrefix;
+      adopt_scheduled_runs = job.adoptScheduledRuns;
     }
     // lib.optionalAttrs (job.ref != null) { inherit (job) ref; }
     // lib.optionalAttrs (job.maxWait != null) { max_wait = job.maxWait; };
@@ -147,6 +148,17 @@ let
           Open pull requests on a head branch with this prefix, updated since
           this job last started, hold back the jobs that run `after` it. Empty
           disables the check.
+        '';
+      };
+      adoptScheduledRuns = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Whether GitHub's own scheduled run of the workflow may stand in for a
+          dispatch while the file still has its `schedule:` block. Off by
+          default: a scheduled run gets no `inputs` context, and a workflow can
+          branch on `github.event_name` or `github.event.schedule`, so the two
+          are only equivalent when the workflow says so.
         '';
       };
     };
