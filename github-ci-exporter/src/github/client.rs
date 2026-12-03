@@ -41,6 +41,9 @@ pub enum ClientError {
         status: StatusCode,
         url: String,
         body: String,
+        /// GitHub said this was throttling, through its headers -- see
+        /// [`is_throttled`]. The body's wording is not relied on.
+        throttled: bool,
     },
     #[error("authentication failed ({status}); check the token and its scopes")]
     Unauthorized { status: StatusCode },
@@ -696,6 +699,7 @@ impl Client {
                     status,
                     url: url.clone(),
                     body: "304 returned for an unconditional request".to_owned(),
+                    throttled: false,
                 });
             }
 
@@ -924,8 +928,13 @@ impl Client {
         // A body that cannot be read is a transport failure, not an empty
         // body: a rate-limit 403 read as empty would look like a refusal, and
         // a refused dispatch is not retried.
+        let throttled = is_throttled(status, response.headers());
         let body = response.text().await?;
-        Ok(PostResponse { status, body })
+        Ok(PostResponse {
+            status,
+            body,
+            throttled,
+        })
     }
 
     /// Decides whether a response warrants a retry, and after how long.
@@ -964,11 +973,13 @@ impl Client {
         if status.is_success() {
             return Ok(response.text().await?);
         }
+        let throttled = is_throttled(status, response.headers());
         let body = response.text().await.unwrap_or_default();
         Err(ClientError::Status {
             status,
             url: url.to_owned(),
             body: body.chars().take(300).collect(),
+            throttled,
         })
     }
 }
@@ -978,6 +989,25 @@ impl Client {
 pub struct PostResponse {
     pub status: StatusCode,
     pub body: String,
+    /// See [`is_throttled`].
+    pub throttled: bool,
+}
+
+/// Whether a response is GitHub throttling the request, judged by its
+/// status and headers rather than its message text.
+///
+/// A `429` always is. A `403` is when it carries `Retry-After` (secondary
+/// rate limits) or reports an exhausted primary budget
+/// (`x-ratelimit-remaining: 0`); any other `403` is a permissions refusal.
+#[must_use]
+pub fn is_throttled(status: StatusCode, headers: &HeaderMap) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS
+        || (status == StatusCode::FORBIDDEN
+            && (headers.contains_key("retry-after")
+                || headers
+                    .get("x-ratelimit-remaining")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.trim() == "0")))
 }
 
 #[derive(Debug, serde::Deserialize)]
