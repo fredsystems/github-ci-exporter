@@ -4,10 +4,6 @@
   inputs = {
     precommit.url = "github:FredSystems/pre-commit-checks";
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
-    rust-overlay = {
-      url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
   };
 
   outputs =
@@ -15,13 +11,22 @@
       self,
       precommit,
       nixpkgs,
-      rust-overlay,
       ...
     }:
     let
       inherit (nixpkgs) lib;
       systems = precommit.lib.supportedSystems;
       forAllSystems = lib.genAttrs systems;
+
+      pkgsFor =
+        system:
+        import nixpkgs {
+          inherit system;
+          overlays = [ precommit.overlays.rust ];
+        };
+
+      # The one Rust toolchain: package build, dev shell and lint hooks.
+      rustToolchainFor = system: (pkgsFor system).rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
     in
     {
       overlays.default = final: _prev: {
@@ -33,11 +38,8 @@
       packages = forAllSystems (
         system:
         let
-          pkgs = import nixpkgs {
-            inherit system;
-            overlays = [ rust-overlay.overlays.default ];
-          };
-          rustToolchain = pkgs.rust-bin.stable.latest.default;
+          pkgs = pkgsFor system;
+          rustToolchain = rustToolchainFor system;
           rustPlatform = pkgs.makeRustPlatform {
             cargo = rustToolchain;
             rustc = rustToolchain;
@@ -81,54 +83,27 @@
       # Validate with `pre-commit run --all-files` inside `nix develop`, which
       # is exactly what CI does. Use `nix flake check --no-build` for a
       # pure-evaluation check.
-      checks = forAllSystems (
-        system:
-        let
-          gitHooks = precommit.inputs.git-hooks;
+      checks = forAllSystems (system: {
+        pre-commit-check = precommit.lib.mkCheck {
+          inherit system;
+          src = ./.;
+          check_rust = true;
+          rustToolchain = rustToolchainFor system;
+          enableXtask = true;
+          rust_options.xtaskCheck = "pc";
           extraExcludes = [ "^Cargo\\.lock$" ];
-          baseModule = precommit.lib.mkBaseCheck { inherit system extraExcludes; };
-          rustModule = precommit.lib.mkRustCheck {
-            inherit system extraExcludes;
-            enableXtask = true;
-            xtaskType = "pc";
-          };
-          mergedHooks = baseModule.hooks // rustModule.hooks;
-          mergedExcludes = (baseModule.excludes or [ ]) ++ (rustModule.excludes or [ ]) ++ extraExcludes;
-          run = gitHooks.lib.${system}.run {
-            src = ./.;
-            hooks = mergedHooks;
-            excludes = mergedExcludes;
-          };
-          rustPassthru = rustModule.passthru or { };
-        in
-        {
-          pre-commit-check = run // {
-            passthru = {
-              devPackages = (run.enabledPackages or [ ]) ++ (rustPassthru.devPackages or [ ]);
-              libPath = rustPassthru.libPath or [ ];
-              inherit (rustPassthru) rustToolchain;
-            };
-            shellHook = run.shellHook or "";
-            enabledPackages = run.enabledPackages or [ ];
-          };
-        }
-      );
+        };
+      });
 
       devShells = forAllSystems (
         system:
         let
-          pkgs = import nixpkgs {
-            inherit system;
-            overlays = [ rust-overlay.overlays.default ];
-          };
+          pkgs = pkgsFor system;
           chk = self.checks.${system}."pre-commit-check";
-          corePkgs = chk.enabledPackages or [ ];
-          extraDev = chk.passthru.devPackages or [ ];
-          # Reuse the exact toolchain the hooks were built against. Mixing in
-          # a separately-resolved one lets cargo and rustc drift by a patch
-          # version, which surfaces as E0514 ("compiled by an incompatible
-          # version of rustc").
-          rustToolchain = chk.passthru.rustToolchain;
+          # The same toolchain the package builds with and the hooks lint
+          # with, so cargo and rustc cannot drift (E0514, "compiled by an
+          # incompatible version of rustc").
+          rustToolchain = rustToolchainFor system;
           ciRustTools = [
             pkgs.cargo-deny
             pkgs.cargo-machete
@@ -153,12 +128,8 @@
           mkExporterShell =
             extraTools:
             pkgs.mkShell {
-              buildInputs = extraDev ++ corePkgs ++ ciRustTools ++ extraTools;
-              # Prepended rather than added to buildInputs so it wins over the
-              # hook set's individually-packaged cargo/clippy/rustfmt.
-              nativeBuildInputs = [ rustToolchain ];
+              buildInputs = [ rustToolchain ] ++ chk.enabledPackages ++ ciRustTools ++ extraTools;
               shellHook = ''
-                export PATH="${rustToolchain}/bin:$PATH"
                 ${chk.shellHook}
                 alias pre-commit="pre-commit run --all-files"
               '';

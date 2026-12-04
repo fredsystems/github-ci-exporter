@@ -43,12 +43,20 @@ jobs:
           '
 
   check:
-    name: Clippy ${{ matrix.toolchain }}
+    # Clippy (-D warnings) on stable only. The MSRV leg checks that the
+    # workspace compiles: an older clippy disagrees with the current one
+    # about lints, which is not what rust-version promises.
+    name: ${{ matrix.toolchain == 'stable' && 'Clippy' || 'Compile' }} ${{ matrix.toolchain }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         toolchain: ["stable", "1.90.0"]
+    # rust-toolchain.toml (the Nix toolchain) overrides `rustup default`,
+    # which is all dtolnay/rust-toolchain sets. RUSTUP_TOOLCHAIN outranks it,
+    # so each leg really runs its toolchain.
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -58,11 +66,18 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: cargo xtask check
+      - if: matrix.toolchain == 'stable'
+        run: cargo xtask check
+      - if: matrix.toolchain != 'stable'
+        run: cargo check --workspace --all-targets --locked
 
   test:
     name: Test
     runs-on: ubuntu-latest
+    # rust-toolchain.toml (the Nix toolchain) overrides `rustup default`,
+    # which is all dtolnay/rust-toolchain sets. RUSTUP_TOOLCHAIN outranks it.
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -76,6 +91,10 @@ jobs:
   audit:
     name: Dependency audit
     runs-on: ubuntu-latest
+    # rust-toolchain.toml (the Nix toolchain) overrides `rustup default`,
+    # which is all dtolnay/rust-toolchain sets. RUSTUP_TOOLCHAIN outranks it.
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
